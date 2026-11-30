@@ -5,6 +5,16 @@
     # Extra labels on the PrometheusRule, e.g. release: <kube-prometheus-stack
     # release name> so its ruleSelector picks the rules up.
     labels: {}
+    # Burn-rate alerts on two SLOs, on top of the alerts above; see
+    # docs/observability.md. The objectives are starting points, to set
+    # against about 30 days of your own data.
+    slo:
+      enabled: false
+      # Share of finished section reconciles that do not fail.
+      reconcileSuccess: 0.99
+      # Share of the time a CR's latest spec has been acted on within five
+      # minutes.
+      convergence: 0.95
 
   ## Prometheus's own ServiceAccount. Secure metrics (the default) answer 403
   ## until the scraper may read them; this binds the chart's metrics-reader
