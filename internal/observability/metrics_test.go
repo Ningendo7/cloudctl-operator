@@ -198,8 +198,8 @@ func TestStateCollector_ManagedPendingAndRDS(t *testing.T) {
 		}
 	}
 	for key := range got {
-		if strings.HasPrefix(key, "cloudctl_app_") {
-			continue // covered by the next test
+		if strings.HasPrefix(key, "cloudctl_app_") || strings.HasPrefix(key, "cloudctl_namespace_resources") {
+			continue // covered by their own tests
 		}
 		if _, ok := want[key]; !ok {
 			t.Errorf("unexpected series %s", key)
@@ -335,5 +335,42 @@ func TestStateCollector_VerifiedAgeIsTheOldestPerType(t *testing.T) {
 	}
 	if _, ok := got["cloudctl_resource_verified_age_seconds{type=s3}"]; ok {
 		t.Error("a type with no verification time yet should have no series, not a zero age")
+	}
+}
+
+// What AWS bills by, per namespace, so a dashboard can price it. A resource
+// the operator let go of is no longer its cost to report.
+func TestStateCollector_CostDrivers(t *testing.T) {
+	cr := appDeps("team-a", "app", depsv1alpha1.AppDependenciesStatus{ManagedResources: []depsv1alpha1.ManagedResource{
+		ledgerEntry("sqs", "orders", depsv1alpha1.ManagedResourceStateVerified),
+		ledgerEntry("sqs", "jobs", depsv1alpha1.ManagedResourceStateVerified),
+		ledgerEntry("sqs", "old", depsv1alpha1.ManagedResourceStateRelinquished),
+	}})
+	cr.Spec = depsv1alpha1.AppDependenciesSpec{
+		RDS: &depsv1alpha1.RDSSpec{Resources: []depsv1alpha1.RDSInstanceSpec{
+			{Name: "a", InstanceClass: "db.t4g.micro", AllocatedStorage: 20},
+			{Name: "b", InstanceClass: "db.t4g.micro", AllocatedStorage: 50},
+			{Name: "c", InstanceClass: "db.r7g.large", AllocatedStorage: 100, HighAvailability: &depsv1alpha1.RDSHighAvailabilitySpec{Enabled: true}},
+		}},
+		DynamoDB: &depsv1alpha1.DynamoDBSpec{Resources: []depsv1alpha1.DynamoDBTableSpec{
+			{Name: "sessions"},
+			{Name: "ledger", Overrides: &depsv1alpha1.DynamoDBOverrides{BillingMode: depsv1alpha1.DynamoDBBillingModeProvisioned}},
+		}},
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme(t)).WithObjects(cr).Build()
+
+	got := gather(t, NewStateCollector(c, nil))
+
+	for key, want := range map[string]float64{
+		"cloudctl_namespace_resources{namespace=team-a,type=sqs}":                                        2,
+		"cloudctl_rds_declared_instances{instance_class=db.t4g.micro,multi_az=false,namespace=team-a}":   2,
+		"cloudctl_rds_declared_storage_gib{instance_class=db.t4g.micro,multi_az=false,namespace=team-a}": 70,
+		"cloudctl_rds_declared_storage_gib{instance_class=db.r7g.large,multi_az=true,namespace=team-a}":  100,
+		"cloudctl_dynamodb_declared_tables{billing_mode=PayPerRequest,namespace=team-a}":                 1,
+		"cloudctl_dynamodb_declared_tables{billing_mode=Provisioned,namespace=team-a}":                   1,
+	} {
+		if g, ok := got[key]; !ok || g != want {
+			t.Errorf("%s = %v (present=%v), want %v", key, g, ok, want)
+		}
 	}
 }

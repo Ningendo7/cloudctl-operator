@@ -373,3 +373,71 @@ tests:
       - eval_time: 30m
         alertname: CloudctlWorkqueueBacklog
         exp_alerts: []
+
+  # --- SLO burn rates (prometheus.rules.slo, objectives 0.99 and 0.95)
+  - name: reconcile errors spend the budget fast
+    interval: 1m
+    input_series:
+      - series: 'cloudctl_section_reconcile_total{section="sqs",result="ready"}'
+        values: '0+100x90'
+      - series: 'cloudctl_section_reconcile_total{section="sqs",result="error"}'
+        values: '0+20x90'
+      - series: 'cloudctl_section_reconcile_total{section="sqs",result="transient"}'
+        values: '0+500x90'
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: CloudctlReconcileErrorBudgetBurn
+        exp_alerts:
+          - exp_labels: {severity: critical}
+            exp_annotations:
+              summary: "Section reconciles are failing fast enough to spend the month's error budget in days"
+              description: "cloudctl_section_reconcile_total shows which section and result; CloudctlAWSPermissionDenied and the CRs' conditions say why."
+          - exp_labels: {severity: warning}
+            exp_annotations:
+              summary: "Section reconciles are failing faster than the error budget allows"
+              description: "cloudctl_section_reconcile_total shows which section and result."
+
+  # Waits are neither good nor bad, so many of them do not hide errors, and
+  # errors well inside the budget do not alert.
+  - name: reconcile errors within the budget
+    interval: 1m
+    input_series:
+      - series: 'cloudctl_section_reconcile_total{section="sqs",result="ready"}'
+        values: '0+1000x90'
+      - series: 'cloudctl_section_reconcile_total{section="sqs",result="error"}'
+        values: '0+1x90'
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: CloudctlReconcileErrorBudgetBurn
+        exp_alerts: []
+
+  - name: half the CRs wait for the operator
+    interval: 1m
+    input_series:
+      - series: 'cloudctl_app_generation_lag{namespace="team-a",name="caught-up"}'
+        values: '0+0x90'
+      - series: 'cloudctl_app_generation_lag{namespace="team-a",name="behind"}'
+        values: '1+0x90'
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: CloudctlConvergenceErrorBudgetBurn
+        exp_alerts:
+          - exp_labels: {severity: critical}
+            exp_annotations:
+              summary: "Spec changes are waiting more than five minutes for the operator, fast enough to spend the month's error budget in days"
+              description: "cloudctl_app_generation_lag shows which CRs; check the workqueue depth, AWS throttling and reconcile durations."
+          - exp_labels: {severity: warning}
+            exp_annotations:
+              summary: "Spec changes are waiting more than five minutes for the operator more often than the error budget allows"
+              description: "cloudctl_app_generation_lag shows which CRs."
+
+  # A spec change the operator acts on within five minutes is not slow.
+  - name: short waits do not count
+    interval: 1m
+    input_series:
+      - series: 'cloudctl_app_generation_lag{namespace="team-a",name="edited-often"}'
+        values: '1 1 1 0 0 0 0 0 0 0 1 1 1 0 0 0 0 0 0 0 1 1 1 0 0 0 0 0 0 0 1 1 1 0 0 0 0 0 0 0 1 1 1 0 0 0 0 0 0 0 1 1 1 0 0 0 0 0 0 0 1 1 1 0 0 0 0 0 0 0 1 1 1 0 0 0 0 0 0 0'
+    alert_rule_test:
+      - eval_time: 75m
+        alertname: CloudctlConvergenceErrorBudgetBurn
+        exp_alerts: []

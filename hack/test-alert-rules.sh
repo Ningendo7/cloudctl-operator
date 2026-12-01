@@ -25,7 +25,8 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
 helm template "$root/charts/chart" \
-	--set prometheus.enabled=true --set prometheus.rules.enabled=true \
+	--set prometheus.enabled=true --set prometheus.rules.enabled=true --set prometheus.rules.slo.enabled=true \
+	--set prometheus.rules.slo.reconcileSuccess=0.99 --set prometheus.rules.slo.convergence=0.95 \
 	--show-only templates/prometheus/controller-manager-alert-rules.yaml |
 	python3 -c 'import sys, yaml; yaml.safe_dump(yaml.safe_load(sys.stdin)["spec"], sys.stdout)' \
 		>"$work/rules.yaml"

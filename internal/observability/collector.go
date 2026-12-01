@@ -57,6 +57,11 @@ type StateCollector struct {
 	appSectionReady *prometheus.Desc
 	generationLag   *prometheus.Desc
 	verifiedAge     *prometheus.Desc
+
+	namespaceResources *prometheus.Desc
+	rdsStorage         *prometheus.Desc
+	rdsDeclared        *prometheus.Desc
+	dynamodbTables     *prometheus.Desc
 }
 
 // NewStateCollector builds the collector. graceByType gives, per ledger
@@ -91,6 +96,18 @@ func NewStateCollector(reader client.Reader, graceByType map[string]time.Duratio
 		verifiedAge: desc("resource_verified_age_seconds",
 			"Age in seconds of the oldest ownership re-verification among a type's ledger entries.",
 			"type"),
+		namespaceResources: desc("namespace_resources",
+			"Resources the operator manages, by namespace and type, not counting ones it has let go.",
+			"namespace", "type"),
+		rdsStorage: desc("rds_declared_storage_gib",
+			"Storage declared for RDS instances in GiB, by namespace, instance class and Multi-AZ. Autoscaling can grow an instance past it.",
+			"namespace", "instance_class", "multi_az"),
+		rdsDeclared: desc("rds_declared_instances",
+			"RDS instances declared, by namespace, instance class and Multi-AZ.",
+			"namespace", "instance_class", "multi_az"),
+		dynamodbTables: desc("dynamodb_declared_tables",
+			"DynamoDB tables declared, by namespace and billing mode. A provisioned table the operator creates gets 5 read and 5 write capacity units.",
+			"namespace", "billing_mode"),
 	}
 }
 
@@ -102,6 +119,10 @@ func (c *StateCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- c.appSectionReady
 	ch <- c.generationLag
 	ch <- c.verifiedAge
+	ch <- c.namespaceResources
+	ch <- c.rdsStorage
+	ch <- c.rdsDeclared
+	ch <- c.dynamodbTables
 }
 
 func (c *StateCollector) Collect(ch chan<- prometheus.Metric) {
@@ -122,6 +143,7 @@ func (c *StateCollector) Collect(ch chan<- prometheus.Metric) {
 	pending := map[pair]int{}
 	rdsStatus := map[string]int{}
 	oldestVerified := map[string]float64{}
+	drivers := newCostDrivers()
 	now := time.Now()
 
 	for i := range list.Items {
@@ -141,7 +163,9 @@ func (c *StateCollector) Collect(ch chan<- prometheus.Metric) {
 			}
 		}
 		c.emitConditions(ch, cr)
+		drivers.add(cr)
 	}
+	drivers.emit(c, ch)
 
 	for k, n := range managed {
 		ch <- prometheus.MustNewConstMetric(c.managed, prometheus.GaugeValue, float64(n), k.a, k.b)
@@ -174,6 +198,60 @@ func (c *StateCollector) emitConditions(ch chan<- prometheus.Metric, cr *depsv1a
 	ch <- prometheus.MustNewConstMetric(c.appReady, prometheus.GaugeValue, ready, cr.Namespace, cr.Name)
 	ch <- prometheus.MustNewConstMetric(c.generationLag, prometheus.GaugeValue,
 		float64(max(cr.Generation-observed, 0)), cr.Namespace, cr.Name)
+}
+
+// costDrivers are what AWS bills by, counted so a dashboard can price them.
+// The operator knows no prices. RDS and DynamoDB are counted as declared:
+// their class, storage and billing mode are in the spec.
+type costDrivers struct {
+	resources map[[2]string]int
+	rdsGiB    map[[3]string]float64
+	rds       map[[3]string]int
+	tables    map[[2]string]int
+}
+
+func newCostDrivers() *costDrivers {
+	return &costDrivers{
+		resources: map[[2]string]int{}, rdsGiB: map[[3]string]float64{},
+		rds: map[[3]string]int{}, tables: map[[2]string]int{},
+	}
+}
+
+func (d *costDrivers) add(cr *depsv1alpha1.AppDependencies) {
+	for _, r := range cr.Status.ManagedResources {
+		if r.State != depsv1alpha1.ManagedResourceStateRelinquished {
+			d.resources[[2]string{cr.Namespace, r.Type}]++
+		}
+	}
+	if cr.Spec.RDS != nil {
+		for _, db := range cr.Spec.RDS.Resources {
+			key := [3]string{cr.Namespace, db.InstanceClass, boolLabel(db.HighAvailability != nil && db.HighAvailability.Enabled)}
+			d.rds[key]++
+			d.rdsGiB[key] += float64(db.AllocatedStorage)
+		}
+	}
+	if cr.Spec.DynamoDB != nil {
+		for _, t := range cr.Spec.DynamoDB.Resources {
+			mode := string(depsv1alpha1.DynamoDBBillingModePayPerRequest)
+			if t.Overrides != nil && t.Overrides.BillingMode != "" {
+				mode = string(t.Overrides.BillingMode)
+			}
+			d.tables[[2]string{cr.Namespace, mode}]++
+		}
+	}
+}
+
+func (d *costDrivers) emit(c *StateCollector, ch chan<- prometheus.Metric) {
+	for k, n := range d.resources {
+		ch <- prometheus.MustNewConstMetric(c.namespaceResources, prometheus.GaugeValue, float64(n), k[0], k[1])
+	}
+	for k, n := range d.rds {
+		ch <- prometheus.MustNewConstMetric(c.rdsDeclared, prometheus.GaugeValue, float64(n), k[0], k[1], k[2])
+		ch <- prometheus.MustNewConstMetric(c.rdsStorage, prometheus.GaugeValue, d.rdsGiB[k], k[0], k[1], k[2])
+	}
+	for k, n := range d.tables {
+		ch <- prometheus.MustNewConstMetric(c.dynamodbTables, prometheus.GaugeValue, float64(n), k[0], k[1])
+	}
 }
 
 func (c *StateCollector) graceFor(resourceType string) time.Duration {
