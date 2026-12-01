@@ -421,12 +421,11 @@ type S3Overrides struct {
 	// +optional
 	VersioningEnabled *bool `json:"versioningEnabled,omitempty"`
 
-	// lifecycleRules overrides the standard lifecycle policy applied when
-	// backup is enabled. An explicitly empty list opts out of the default
-	// entirely, rather than falling back to it — this only works because
-	// the field has no omitempty; a zero-length slice with omitempty would
-	// serialize identically to the field being absent, losing that
-	// distinction.
+	// lifecycleRules is the bucket's whole set of lifecycle rules: any other
+	// rule on the bucket is removed, and an empty list removes them all. When
+	// unset, rules the operator didn't add are kept, and backup's default
+	// rule is added only to a bucket with no other rule. No omitempty, so
+	// that an empty list stays distinct from unset.
 	// +optional
 	// +kubebuilder:validation:MaxItems=10
 	// +listType=map
@@ -1028,6 +1027,13 @@ type ManagedResource struct {
 	// resource, so it isn't read back before the trust window expires.
 	// +optional
 	AppliedDigest string `json:"appliedDigest,omitempty"`
+
+	// lifecycleRuleIDs are the lifecycle rules applied to this bucket from
+	// overrides.lifecycleRules, so that unsetting it removes them and no
+	// others. Set by the operator on S3 entries only.
+	// +optional
+	// +kubebuilder:validation:MaxItems=10
+	LifecycleRuleIDs []string `json:"lifecycleRuleIDs,omitempty"`
 
 	// onDelete is what the operator will do with this resource if the CR is
 	// deleted or the entry leaves spec. Set by the operator on every pass.

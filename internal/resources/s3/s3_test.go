@@ -874,6 +874,211 @@ func TestEnsure_AdoptingBucket_EmitsAdoptedEvent(t *testing.T) {
 	}
 }
 
+// teamLifecycleRule keeps old versions for a year. The multipart setting is
+// one the operator never writes, so the rule can't compare as equal.
+func teamLifecycleRule() types.LifecycleRule {
+	return types.LifecycleRule{
+		ID:                             strPtr("keep-old-versions-a-year"),
+		Status:                         types.ExpirationStatusEnabled,
+		Filter:                         &types.LifecycleRuleFilter{Prefix: strPtr("")},
+		NoncurrentVersionExpiration:    &types.NoncurrentVersionExpiration{NoncurrentDays: aws.Int32(365)},
+		AbortIncompleteMultipartUpload: &types.AbortIncompleteMultipartUpload{DaysAfterInitiation: aws.Int32(7)},
+	}
+}
+
+func lifecycleIDs(b *fakeBucket) []string {
+	ids := make([]string, 0, len(b.lifecycleRules))
+	for _, r := range b.lifecycleRules {
+		ids = append(ids, aws.ToString(r.ID))
+	}
+	return ids
+}
+
+// lifecycleFixture is a bucket that exists before the CR adopts it.
+type lifecycleFixture struct {
+	t      *testing.T
+	client *fakeS3
+	bucket *fakeBucket
+	ledger []depsv1alpha1.ManagedResource
+	events []recordedEvent
+}
+
+func newLifecycleFixture(t *testing.T, rules ...types.LifecycleRule) *lifecycleFixture {
+	t.Helper()
+	b := &fakeBucket{tags: map[string]string{"team": "payments"}, hasLifecycle: len(rules) > 0, lifecycleRules: rules}
+	client := newFakeS3()
+	client.buckets[bucketName("default", "checkout-service", "receipts", testAccountID)] = b
+	return &lifecycleFixture{t: t, client: client, bucket: b}
+}
+
+// ensure runs one pass. A nil rules leaves overrides.lifecycleRules unset.
+func (f *lifecycleFixture) ensure(backup bool, rules []depsv1alpha1.S3LifecycleRule) error {
+	f.t.Helper()
+	recordEvent, events := newEventCollector()
+	spec := &depsv1alpha1.S3Spec{Resources: []depsv1alpha1.S3BucketSpec{{
+		Name: "receipts", Adopt: true,
+		Backup:    &depsv1alpha1.S3BackupSpec{Enabled: backup},
+		Overrides: &depsv1alpha1.S3Overrides{LifecycleRules: rules},
+	}}}
+	ledger, err := Ensure(context.Background(), f.client, nil, nil, "default", "checkout-service", "uid-1", testRegion, testAccountID, spec, f.ledger, nil, recordEvent)
+	f.ledger, f.events = ledger, *events
+	return err
+}
+
+func (f *lifecycleFixture) mustEnsure(backup bool, rules []depsv1alpha1.S3LifecycleRule, want ...string) {
+	f.t.Helper()
+	if err := f.ensure(backup, rules); err != nil {
+		f.t.Fatalf("Ensure() error = %v", err)
+	}
+	if got := lifecycleIDs(f.bucket); !slices.Equal(got, want) {
+		f.t.Fatalf("bucket rules = %v, want %v", got, want)
+	}
+}
+
+func (f *lifecycleFixture) expireTrust() {
+	stale := metav1.NewTime(time.Now().Add(-2 * status.TrustWindow))
+	for i := range f.ledger {
+		f.ledger[i].LastVerifiedAt = &stale
+	}
+}
+
+var archiveRule = []depsv1alpha1.S3LifecycleRule{{ID: "expire-after-90", ExpirationAfterDays: aws.Int32(90)}}
+
+func TestEnsure_WithoutLifecycleRulesInSpecABucketsOwnRulesAreKept(t *testing.T) {
+	const own = "keep-old-versions-a-year"
+	for _, backup := range []bool{false, true} {
+		t.Run(fmt.Sprintf("backup=%t", backup), func(t *testing.T) {
+			f := newLifecycleFixture(t, teamLifecycleRule())
+			f.mustEnsure(backup, nil, own)
+			f.mustEnsure(backup, nil, own)
+			f.expireTrust()
+			f.mustEnsure(backup, nil, own)
+			if f.client.lifecycleWrites != 0 {
+				t.Errorf("got %d lifecycle writes, want none", f.client.lifecycleWrites)
+			}
+		})
+	}
+
+	t.Run("backup adds its rule to an adopted bucket with no rules, and off removes it", func(t *testing.T) {
+		f := newLifecycleFixture(t)
+		f.mustEnsure(true, nil, defaultLifecycleRuleID)
+		f.mustEnsure(false, nil)
+	})
+
+	t.Run("the default rule stays, and is corrected, when another is added later", func(t *testing.T) {
+		f := newLifecycleFixture(t)
+		f.mustEnsure(true, nil, defaultLifecycleRuleID)
+		f.bucket.lifecycleRules[0].NoncurrentVersionExpiration.NoncurrentDays = aws.Int32(1)
+		f.bucket.lifecycleRules = append(f.bucket.lifecycleRules, teamLifecycleRule())
+		f.bucket.minTransition = types.TransitionDefaultMinimumObjectSizeVariesByStorageClass
+		f.mustEnsure(true, nil, own, defaultLifecycleRuleID)
+		if got := aws.ToInt32(f.bucket.lifecycleRules[1].NoncurrentVersionExpiration.NoncurrentDays); got != 30 {
+			t.Errorf("default rule expires versions after %d days, want 30", got)
+		}
+		if f.bucket.lifecycleRules[0].AbortIncompleteMultipartUpload == nil {
+			t.Error("the kept rule lost a setting")
+		}
+		if f.bucket.minTransition != types.TransitionDefaultMinimumObjectSizeVariesByStorageClass {
+			t.Errorf("minimum transition size was reset to %s", f.bucket.minTransition)
+		}
+	})
+}
+
+func TestEnsure_LifecycleRulesInSpecAreTheWholeSet(t *testing.T) {
+	for name, tc := range map[string]struct {
+		rules []depsv1alpha1.S3LifecycleRule
+		want  []string
+	}{
+		"a list":     {archiveRule, []string{"expire-after-90"}},
+		"empty list": {[]depsv1alpha1.S3LifecycleRule{}, []string{}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newLifecycleFixture(t, teamLifecycleRule())
+			f.mustEnsure(true, tc.rules, tc.want...)
+			if countEvents(f.events, "BucketLifecycleRulesReplaced") != 1 ||
+				!slices.ContainsFunc(f.events, func(e recordedEvent) bool {
+					return strings.Contains(e.message, "keep-old-versions-a-year")
+				}) {
+				t.Errorf("expected one event naming the removed rule, got %+v", f.events)
+			}
+			f.mustEnsure(true, tc.rules, tc.want...)
+			if countEvents(f.events, "BucketLifecycleRulesReplaced") != 0 {
+				t.Errorf("expected no event when nothing changes, got %+v", f.events)
+			}
+		})
+	}
+
+	t.Run("replacing the operator's own rule emits no event", func(t *testing.T) {
+		f := newLifecycleFixture(t)
+		f.mustEnsure(true, nil, defaultLifecycleRuleID)
+		f.mustEnsure(true, archiveRule, "expire-after-90")
+		if countEvents(f.events, "BucketLifecycleRulesReplaced") != 0 {
+			t.Errorf("unexpected event: %+v", f.events)
+		}
+	})
+}
+
+func TestEnsure_UnsettingLifecycleRulesRemovesOnlyTheOnesItApplied(t *testing.T) {
+	const own = "keep-old-versions-a-year"
+	addOwn := func(f *lifecycleFixture) {
+		f.bucket.lifecycleRules = append(f.bucket.lifecycleRules, teamLifecycleRule())
+	}
+
+	t.Run("inside the trust window", func(t *testing.T) {
+		f := newLifecycleFixture(t)
+		f.mustEnsure(false, archiveRule, "expire-after-90")
+		addOwn(f)
+		f.mustEnsure(false, nil, own)
+		if ids := f.ledger[0].LifecycleRuleIDs; len(ids) != 0 {
+			t.Errorf("recorded IDs = %v after the rules were removed, want none", ids)
+		}
+	})
+
+	t.Run("after an ownership recheck rebuilt the entry", func(t *testing.T) {
+		f := newLifecycleFixture(t)
+		f.mustEnsure(false, archiveRule, "expire-after-90")
+		f.expireTrust()
+		f.mustEnsure(false, archiveRule, "expire-after-90")
+		addOwn(f)
+		f.expireTrust()
+		f.mustEnsure(false, nil, own)
+	})
+
+	t.Run("an entry from before IDs were recorded gets them on the next pass", func(t *testing.T) {
+		f := newLifecycleFixture(t)
+		f.mustEnsure(false, archiveRule, "expire-after-90")
+		f.ledger[0].LifecycleRuleIDs = nil
+		f.mustEnsure(false, archiveRule, "expire-after-90")
+		f.mustEnsure(false, nil)
+	})
+
+	t.Run("backup's default follows when no rule is left", func(t *testing.T) {
+		f := newLifecycleFixture(t)
+		f.mustEnsure(true, archiveRule, "expire-after-90")
+		f.mustEnsure(true, nil, defaultLifecycleRuleID)
+	})
+
+	t.Run("a bucket that was let go keeps them when adopted again", func(t *testing.T) {
+		f := newLifecycleFixture(t)
+		f.mustEnsure(false, archiveRule, "expire-after-90")
+		f.ledger[0] = status.Relinquished(f.ledger[0])
+		f.mustEnsure(false, nil, "expire-after-90")
+	})
+}
+
+// Rules written before a step that fails would be on the bucket with no
+// record, and stay there once unset.
+func TestEnsure_LifecycleRulesAreNotAppliedWhenTheBucketCantBeRecorded(t *testing.T) {
+	f := newLifecycleFixture(t)
+	f.client.getBucketWebsiteErr = errors.New("AccessDenied")
+	if err := f.ensure(false, archiveRule); err == nil {
+		t.Fatal("expected Ensure() to fail")
+	}
+	if f.client.lifecycleWrites != 0 {
+		t.Errorf("got %d lifecycle writes on a pass that recorded nothing", f.client.lifecycleWrites)
+	}
+}
+
 func TestEnsure_LifecycleUnchanged_IsNotRewritten(t *testing.T) {
 	client := newFakeS3()
 	spec := &depsv1alpha1.S3Spec{Resources: []depsv1alpha1.S3BucketSpec{

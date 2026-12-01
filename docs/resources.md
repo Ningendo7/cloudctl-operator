@@ -23,7 +23,7 @@ spec:
 | Field | Notes |
 |---|---|
 | `name` | Required. Combined with the CR's namespace/name to form the actual AWS queue name (see [architecture.md](architecture.md#naming)). |
-| `dlq` | Creates a companion dead-letter queue and wires up a redrive policy. The DLQ inherits the main queue's `fifo`-ness — AWS requires a FIFO source queue to pair with a FIFO DLQ. |
+| `dlq` | Creates a companion dead-letter queue and wires up a redrive policy. The DLQ inherits the main queue's `fifo`-ness — AWS requires a FIFO source queue to pair with a FIFO DLQ. A new DLQ keeps messages for 14 days; a retention changed later in AWS is kept. |
 | `fifo` | Ordered, deduplicated delivery. **Immutable once set** — AWS doesn't support converting between FIFO and standard queues. |
 | `deletionPolicy` | `Retain` (default) or `Delete`. See [architecture.md](architecture.md#deletion-is-a-lifecycle-not-a-single-api-call). |
 | `force` | Allows deleting a queue that isn't empty (visible, in-flight, *and* delayed message counts are all checked independently). |
@@ -145,9 +145,9 @@ spec:
 | `force` | Allows deleting a non-empty bucket. Deletion itself empties every object version and delete marker (paginated, batched 1000 at a time) and aborts in-progress multipart uploads before calling `DeleteBucket` — unlike the other resources, S3 has no single "delete everything" call. |
 | `adopt` | Same semantics as the other resources. |
 | `sharedWith` | Same semantics as the other resources (see [IAM](#iam)). |
-| `backup.enabled` | Enables versioning and a lifecycle policy that cleans up superseded (noncurrent) object versions after 30 days by default. Deliberately never expires or transitions the *current* object — backup protects live data, it doesn't put a deletion timer on it. |
+| `backup.enabled` | Enables versioning and, on a bucket with no other lifecycle rule, a rule that cleans up superseded (noncurrent) object versions after 30 days. Deliberately never expires or transitions the *current* object — backup protects live data, it doesn't put a deletion timer on it. |
 | `overrides.versioningEnabled` | Controls versioning independently of `backup` — useful for a bucket that wants versioning without backup's lifecycle policy, or vice versa. Versioning is turned on by `backup` or by this set to `true`, and suspended only by this set to `false`: a bucket whose spec says nothing keeps whatever it has, since something else (AWS Backup for S3 needs it) may have turned it on. |
-| `overrides.lifecycleRules` | Replaces the default backup lifecycle policy entirely. An explicitly empty list (`[]`) opts out of any lifecycle policy, even with `backup.enabled: true` — it does not fall back to the default. |
+| `overrides.lifecycleRules` | The bucket's whole set of lifecycle rules: every other rule on it is removed, including those an adopted bucket came with, and `[]` removes them all, even with `backup.enabled: true`. Removing or replacing a rule the operator didn't add emits a `BucketLifecycleRulesReplaced` warning. When unset, other rules on the bucket are kept; unsetting it later removes only the rules it applied (`lifecycleRuleIDs` in status). |
 | `encryption.enabled` / `encryption.kmsKeyRef` | See [KMS](#kms) below. |
 
 Deletion safety matches SQS/SNS in full: a bucket policy Deny on
