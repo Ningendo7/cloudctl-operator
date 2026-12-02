@@ -109,6 +109,23 @@ func deleteQueueIfExists(t *testing.T, client *sqs.Client, namespace, crName, re
 	_, _ = client.DeleteQueue(context.Background(), &sqs.DeleteQueueInput{QueueUrl: urlOut.QueueUrl})
 }
 
+// deleteTopicAndSubscriptions unsubscribes everything from a topic, then
+// deletes it: SNS keeps a deleted topic's subscriptions.
+func deleteTopicAndSubscriptions(client *sns.Client, topicARN string) {
+	ctx := context.Background()
+	pages := sns.NewListSubscriptionsByTopicPaginator(client, &sns.ListSubscriptionsByTopicInput{TopicArn: &topicARN})
+	for pages.HasMorePages() {
+		page, err := pages.NextPage(ctx)
+		if err != nil {
+			break
+		}
+		for _, sub := range page.Subscriptions {
+			_, _ = client.Unsubscribe(ctx, &sns.UnsubscribeInput{SubscriptionArn: sub.SubscriptionArn})
+		}
+	}
+	_, _ = client.DeleteTopic(ctx, &sns.DeleteTopicInput{TopicArn: &topicARN})
+}
+
 func TestLive_Ensure_CreatesRealQueueWithAttributesAndTags(t *testing.T) {
 	client := newLiveClient(t)
 	ctx := context.Background()
@@ -968,7 +985,7 @@ func setupLiveSubscriptionFixture(t *testing.T) liveSubscriptionFixture {
 		t.Fatalf("real CreateTopic() (setup) error = %v", err)
 	}
 	topicARN := *createTopicOut.TopicArn
-	t.Cleanup(func() { _, _ = snsClient.DeleteTopic(context.Background(), &sns.DeleteTopicInput{TopicArn: &topicARN}) })
+	t.Cleanup(func() { deleteTopicAndSubscriptions(snsClient, topicARN) })
 
 	ref := depsv1alpha1.ConsumeRef{Namespace: "team-b", Name: "platform-service", ResourceName: "events"}
 	producer := newAuthorizedTopicProducer("team-b", "platform-service", "events", topicARN, "default", "checkout-service")
@@ -1166,7 +1183,7 @@ func TestLive_EnsureSubscriptions_DeliversThroughATopicAndQueueThatRefuseHTTP(t 
 	}}
 	// Registered before Ensure, which creates the topic before it can fail.
 	topicARN := cloudctlaws.TopicARN(cfg.Region, *identity.Account, cloudctlaws.ResourceName(namespace, crName, "sns", "events", 256))
-	t.Cleanup(func() { _, _ = snsClient.DeleteTopic(context.Background(), &sns.DeleteTopicInput{TopicArn: &topicARN}) })
+	t.Cleanup(func() { deleteTopicAndSubscriptions(snsClient, topicARN) })
 	topicLedger, err := snspkg.Ensure(ctx, snsClient, nil, namespace, crName, "uid-1", cfg.Region, *identity.Account, topicSpec, nil, nil, nil)
 	if err != nil {
 		t.Fatalf("sns Ensure() error = %v", err)
@@ -1271,7 +1288,7 @@ func TestLive_EnsureSubscriptions_TenSubscriptionsFitInTheQueuePolicy(t *testing
 			t.Fatalf("real CreateTopic() (setup) error = %v", err)
 		}
 		topicARN := *created.TopicArn
-		t.Cleanup(func() { _, _ = snsClient.DeleteTopic(context.Background(), &sns.DeleteTopicInput{TopicArn: &topicARN}) })
+		t.Cleanup(func() { deleteTopicAndSubscriptions(snsClient, topicARN) })
 		producerName := fmt.Sprintf("platform-%d", i)
 		producers = append(producers, newAuthorizedTopicProducer("team-b", producerName, "events", topicARN, "default", "checkout-service"))
 		refs = append(refs, depsv1alpha1.ConsumeRef{Namespace: "team-b", Name: producerName, ResourceName: "events"})

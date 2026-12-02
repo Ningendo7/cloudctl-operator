@@ -159,7 +159,14 @@ func TestLive_AlarmReachesAnEncryptedTopic(t *testing.T) {
 	// Registered before Ensure, which creates the topic before it can fail.
 	topicARN := cloudctlaws.TopicARN(region, accountID, cloudctlaws.ResourceName(namespace, crName, "sns", "alerts", 256))
 	t.Cleanup(func() {
-		_, _ = snsClient.DeleteTopic(context.Background(), &snssdk.DeleteTopicInput{TopicArn: &topicARN})
+		// SNS keeps a deleted topic's subscriptions.
+		ctx := context.Background()
+		if subs, err := snsClient.ListSubscriptionsByTopic(ctx, &snssdk.ListSubscriptionsByTopicInput{TopicArn: &topicARN}); err == nil {
+			for _, sub := range subs.Subscriptions {
+				_, _ = snsClient.Unsubscribe(ctx, &snssdk.UnsubscribeInput{SubscriptionArn: sub.SubscriptionArn})
+			}
+		}
+		_, _ = snsClient.DeleteTopic(ctx, &snssdk.DeleteTopicInput{TopicArn: &topicARN})
 	})
 	ledger, err := snspkg.Ensure(ctx, snsClient, nil, namespace, crName, "uid-1", region, accountID, snsSpec, []depsv1alpha1.ManagedResource{key}, nil, nil)
 	if err != nil {
