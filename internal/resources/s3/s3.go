@@ -22,6 +22,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -78,7 +79,10 @@ type bucketOptions struct {
 	versioningOverride   *bool
 	lifecycleOverride    []depsv1alpha1.S3LifecycleRule
 	lifecycleOverrideSet bool
-	kmsKeyARN            *string
+	// appliedLifecycleRuleIDs are the rules the ledger says were applied
+	// from lifecycleOverride.
+	appliedLifecycleRuleIDs []string
+	kmsKeyARN               *string
 	// checkAdoptedKey vets the key an existing bucket is encrypted with
 	// before it is adopted; nil skips the check.
 	checkAdoptedKey func(ctx context.Context, currentKey string) error
@@ -205,7 +209,12 @@ func ensureBucket(
 	bucket := bucketName(namespace, crName, resourceName, accountID)
 	bucketArn := cloudctlaws.ARN("s3", "", "", bucket)
 
-	if existing, existingFound := status.FindManagedResource(ledger, resourceType, resourceName); existingFound && !status.NeedsRevalidation(existing) {
+	existing, existingFound := status.FindManagedResource(ledger, resourceType, resourceName)
+	// A bucket that was let go counts as any other existing bucket.
+	if existingFound && existing.State != depsv1alpha1.ManagedResourceStateRelinquished {
+		opts.appliedLifecycleRuleIDs = existing.LifecycleRuleIDs
+	}
+	if existingFound && !status.NeedsRevalidation(existing) {
 		trustedLedger, present, trustErr := ensureWithinTrust(ctx, awsClient, bucket, existing, opts, ledger, recordEvent)
 		if trustErr != nil || present {
 			return trustedLedger, trustErr
@@ -240,7 +249,12 @@ func ensureBucket(
 	}
 	warnIfPublic(ctx, awsClient, bucket, recordEvent)
 
-	return recordVerified(ledger, resourceName, bucketArn, opts.deletionPolicy, opts.force), nil
+	// Last, so that nothing can fail between applying rules and recording
+	// their IDs: an unrecorded rule would outlive its spec entry.
+	if err := reconcileLifecycle(ctx, awsClient, bucket, opts, recordEvent); err != nil {
+		return ledger, wrapAWSError(err, "reconciling bucket attributes")
+	}
+	return recordVerified(ledger, resourceName, bucketArn, opts), nil
 }
 
 // ensureWithinTrust handles a bucket whose ownership was verified recently.
@@ -272,6 +286,9 @@ func ensureWithinTrust(
 	// the window lapses: this already reads the bucket every pass, so a
 	// missing one is recreated by the full path.
 	attrErr := reconcileBucketAttributes(ctx, awsClient, bucket, opts)
+	if attrErr == nil {
+		attrErr = reconcileLifecycle(ctx, awsClient, bucket, opts, recordEvent)
+	}
 	switch {
 	case attrErr != nil && isNotFoundError(attrErr):
 		if recordEvent != nil {
@@ -281,6 +298,8 @@ func ensureWithinTrust(
 	case attrErr != nil:
 		return ledger, false, wrapAWSError(attrErr, "reconciling bucket attributes")
 	}
+	updated.LifecycleRuleIDs = opts.lifecycleRuleIDs()
+	status.UpsertManagedResource(&ledger, updated)
 	return ledger, true, nil
 }
 
@@ -384,20 +403,13 @@ func adoptBucket(
 	return nil
 }
 
-// reconcileBucketAttributes corrects drift on versioning, encryption and the
-// lifecycle policy, writing only when AWS differs from the desired state.
+// reconcileBucketAttributes corrects drift on versioning and encryption,
+// writing only when AWS differs from the desired state.
 func reconcileBucketAttributes(ctx context.Context, awsClient s3API, bucket string, opts bucketOptions) error {
 	if err := reconcileVersioning(ctx, awsClient, bucket, opts); err != nil {
 		return err
 	}
-	// Encryption is checked before the lifecycle step, which has its own
-	// early return on the (very common) "no lifecycle rules configured"
-	// path - placing it after would silently skip encryption reconciliation
-	// for exactly that common case.
-	if err := reconcileEncryption(ctx, awsClient, bucket, opts); err != nil {
-		return err
-	}
-	return reconcileLifecycle(ctx, awsClient, bucket, opts)
+	return reconcileEncryption(ctx, awsClient, bucket, opts)
 }
 
 // reconcileVersioning turns versioning on when the spec asks for it, and
@@ -490,39 +502,92 @@ func currentBucketEncryption(ctx context.Context, awsClient s3API, bucket string
 	return "", false, nil
 }
 
-func reconcileLifecycle(ctx context.Context, awsClient s3API, bucket string, opts bucketOptions) error {
-	rules := desiredLifecycleRules(opts)
-	desired := buildLifecycleRules(rules)
-	var currentRules []types.LifecycleRule
+// reconcileLifecycle makes the spec's lifecycle rules the bucket's whole set.
+// When the spec has none, only the operator's own rules change.
+func reconcileLifecycle(ctx context.Context, awsClient s3API, bucket string, opts bucketOptions, recordEvent status.EventRecorder) error {
 	currentOut, err := awsClient.GetBucketLifecycleConfiguration(ctx, &s3sdk.GetBucketLifecycleConfigurationInput{Bucket: &bucket})
 	switch {
 	case err == nil:
-		currentRules = currentOut.Rules
-	case !isNoSuchLifecycleConfiguration(err):
+	case isNoSuchLifecycleConfiguration(err):
+		currentOut = &s3sdk.GetBucketLifecycleConfigurationOutput{}
+	default:
 		return fmt.Errorf("reading lifecycle policy: %w", err)
 	}
-	if lifecycleRulesMatch(currentRules, desired) {
+
+	kept, managed := splitLifecycleRules(currentOut.Rules, opts)
+	desired := buildLifecycleRules(desiredLifecycleRules(opts, kept, managed))
+	// kept is left out of the comparison: its rules can use settings that
+	// never compare as equal.
+	if lifecycleRulesMatch(managed, desired) {
 		return nil
 	}
 
-	if len(rules) == 0 {
-		_, err := awsClient.DeleteBucketLifecycle(ctx, &s3sdk.DeleteBucketLifecycleInput{Bucket: &bucket})
-		if err != nil && !isNotFoundError(err) {
-			return fmt.Errorf("removing lifecycle policy: %w", err)
+	if rules := slices.Concat(kept, desired); len(rules) > 0 {
+		_, err = awsClient.PutBucketLifecycleConfiguration(ctx, &s3sdk.PutBucketLifecycleConfigurationInput{
+			Bucket:                 &bucket,
+			LifecycleConfiguration: &types.BucketLifecycleConfiguration{Rules: rules},
+			// Leaving it out resets it, which changes what kept rules do.
+			TransitionDefaultMinimumObjectSize: currentOut.TransitionDefaultMinimumObjectSize,
+		})
+		if err != nil {
+			return fmt.Errorf("setting lifecycle policy: %w", err)
 		}
-		return nil
+	} else if _, err = awsClient.DeleteBucketLifecycle(ctx, &s3sdk.DeleteBucketLifecycleInput{Bucket: &bucket}); err != nil && !isNotFoundError(err) {
+		return fmt.Errorf("removing lifecycle policy: %w", err)
 	}
 
-	_, err = awsClient.PutBucketLifecycleConfiguration(ctx, &s3sdk.PutBucketLifecycleConfigurationInput{
-		Bucket: &bucket,
-		LifecycleConfiguration: &types.BucketLifecycleConfiguration{
-			Rules: desired,
-		},
-	})
-	if err != nil {
-		return fmt.Errorf("setting lifecycle policy: %w", err)
+	if replaced := replacedLifecycleRules(managed, desired, opts); len(replaced) > 0 && recordEvent != nil {
+		recordEvent("Warning", "BucketLifecycleRulesReplaced", fmt.Sprintf(
+			"S3 bucket %s: overrides.lifecycleRules removed or replaced %d rule(s) the operator didn't add: %s", bucket, len(replaced), strings.Join(replaced, ", ")))
 	}
 	return nil
+}
+
+// splitLifecycleRules separates the rules to leave alone from the ones to
+// bring in line with the spec, which is all of them when it lists any.
+func splitLifecycleRules(current []types.LifecycleRule, opts bucketOptions) (kept, managed []types.LifecycleRule) {
+	if opts.lifecycleOverrideSet {
+		return nil, current
+	}
+	for _, r := range current {
+		if opts.addedLifecycleRule(r) {
+			managed = append(managed, r)
+		} else {
+			kept = append(kept, r)
+		}
+	}
+	return kept, managed
+}
+
+// addedLifecycleRule reports whether the operator put this rule on the bucket.
+func (o bucketOptions) addedLifecycleRule(r types.LifecycleRule) bool {
+	id := aws.ToString(r.ID)
+	return id == defaultLifecycleRuleID || slices.Contains(o.appliedLifecycleRuleIDs, id)
+}
+
+// lifecycleRuleIDs are the rule IDs to record once the spec is applied. The
+// default rule's fixed ID needs no record.
+func (o bucketOptions) lifecycleRuleIDs() []string {
+	ids := make([]string, 0, len(o.lifecycleOverride))
+	for _, r := range o.lifecycleOverride {
+		ids = append(ids, r.ID)
+	}
+	return ids
+}
+
+// replacedLifecycleRules lists the rules the operator didn't add that aren't
+// in desired as they were.
+func replacedLifecycleRules(managed, desired []types.LifecycleRule, opts bucketOptions) []string {
+	var ids []string
+	for _, r := range managed {
+		unchanged := slices.ContainsFunc(desired, func(d types.LifecycleRule) bool {
+			return lifecycleRulesMatch([]types.LifecycleRule{r}, []types.LifecycleRule{d})
+		})
+		if !unchanged && !opts.addedLifecycleRule(r) {
+			ids = append(ids, aws.ToString(r.ID))
+		}
+	}
+	return ids
 }
 
 func isNoSuchLifecycleConfiguration(err error) bool {
@@ -632,16 +697,17 @@ func isServerSideEncryptionConfigurationNotFound(err error) bool {
 	return errors.As(err, &apiErr) && apiErr.ErrorCode() == "ServerSideEncryptionConfigurationNotFoundError"
 }
 
-// desiredLifecycleRules resolves which rules to apply this reconcile: an
-// explicit override (even an empty list, meaning "no lifecycle policy at
-// all" - see S3Overrides.LifecycleRules' own doc comment for why this only
-// works because that field has no omitempty), otherwise the default when
-// backup is enabled, otherwise none.
-func desiredLifecycleRules(opts bucketOptions) []depsv1alpha1.S3LifecycleRule {
+// desiredLifecycleRules returns the spec's rules, or backup's default. The
+// default isn't added next to a kept rule: where expirations overlap S3
+// honours the shorter one, so it would cut a longer retention short.
+func desiredLifecycleRules(opts bucketOptions, kept, managed []types.LifecycleRule) []depsv1alpha1.S3LifecycleRule {
 	if opts.lifecycleOverrideSet {
 		return opts.lifecycleOverride
 	}
-	if opts.backupEnabled {
+	hasDefault := slices.ContainsFunc(managed, func(r types.LifecycleRule) bool {
+		return aws.ToString(r.ID) == defaultLifecycleRuleID
+	})
+	if opts.backupEnabled && (len(kept) == 0 || hasDefault) {
 		return defaultLifecycleRules()
 	}
 	return nil
@@ -693,21 +759,22 @@ func buildLifecycleRules(rules []depsv1alpha1.S3LifecycleRule) []types.Lifecycle
 	return out
 }
 
-func recordVerified(ledger []depsv1alpha1.ManagedResource, ledgerName, arn string, deletionPolicy depsv1alpha1.DeletionPolicy, force bool) []depsv1alpha1.ManagedResource {
+func recordVerified(ledger []depsv1alpha1.ManagedResource, ledgerName, arn string, opts bucketOptions) []depsv1alpha1.ManagedResource {
 	now := metav1.Now()
 	createdAt := now
 	if existing, existingFound := status.FindManagedResource(ledger, resourceType, ledgerName); existingFound {
 		createdAt = existing.CreatedAt
 	}
 	status.UpsertManagedResource(&ledger, depsv1alpha1.ManagedResource{
-		Type:           resourceType,
-		Name:           ledgerName,
-		ARN:            arn,
-		State:          depsv1alpha1.ManagedResourceStateVerified,
-		DeletionPolicy: deletionPolicy,
-		Force:          force,
-		CreatedAt:      createdAt,
-		LastVerifiedAt: &now,
+		Type:             resourceType,
+		Name:             ledgerName,
+		ARN:              arn,
+		State:            depsv1alpha1.ManagedResourceStateVerified,
+		DeletionPolicy:   opts.deletionPolicy,
+		Force:            opts.force,
+		CreatedAt:        createdAt,
+		LastVerifiedAt:   &now,
+		LifecycleRuleIDs: opts.lifecycleRuleIDs(),
 	})
 	return ledger
 }

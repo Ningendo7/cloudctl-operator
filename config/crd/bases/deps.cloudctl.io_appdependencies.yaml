@@ -762,12 +762,11 @@ spec:
                           properties:
                             lifecycleRules:
                               description: |-
-                                lifecycleRules overrides the standard lifecycle policy applied when
-                                backup is enabled. An explicitly empty list opts out of the default
-                                entirely, rather than falling back to it — this only works because
-                                the field has no omitempty; a zero-length slice with omitempty would
-                                serialize identically to the field being absent, losing that
-                                distinction.
+                                lifecycleRules is the bucket's whole set of lifecycle rules: any other
+                                rule on the bucket is removed, and an empty list removes them all. When
+                                unset, rules the operator didn't add are kept, and backup's default
+                                rule is added only to a bucket with no other rule. No omitempty, so
+                                that an empty list stays distinct from unset.
                               items:
                                 description: S3LifecycleRule overrides a single lifecycle
                                   transition/expiration rule.
@@ -1468,6 +1467,15 @@ spec:
                         still match this CR. Unset if never verified since creation.
                       format: date-time
                       type: string
+                    lifecycleRuleIDs:
+                      description: |-
+                        lifecycleRuleIDs are the lifecycle rules applied to this bucket from
+                        overrides.lifecycleRules, so that unsetting it removes them and no
+                        others. Set by the operator on S3 entries only.
+                      items:
+                        type: string
+                      maxItems: 10
+                      type: array
                     name:
                       description: name is the resource-key from spec (e.g. the queue's
                         `name`).

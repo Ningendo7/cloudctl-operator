@@ -80,6 +80,7 @@ type fakeBucket struct {
 	versioningStatus types.BucketVersioningStatus
 	hasLifecycle     bool
 	lifecycleRules   []types.LifecycleRule
+	minTransition    types.TransitionDefaultMinimumObjectSize
 	versions         []fakeObjectVersion
 	uploads          []fakeUpload
 	// kmsKeyARN backs GetBucketEncryption's response - empty means no
@@ -309,7 +310,7 @@ func (f *fakeS3) GetBucketLifecycleConfiguration(_ context.Context, in *s3sdk.Ge
 	if !b.hasLifecycle {
 		return nil, &fakeAWSError{code: "NoSuchLifecycleConfiguration"}
 	}
-	return &s3sdk.GetBucketLifecycleConfigurationOutput{Rules: b.lifecycleRules}, nil
+	return &s3sdk.GetBucketLifecycleConfigurationOutput{Rules: b.lifecycleRules, TransitionDefaultMinimumObjectSize: b.minTransition}, nil
 }
 
 func (f *fakeS3) PutBucketLifecycleConfiguration(_ context.Context, in *s3sdk.PutBucketLifecycleConfigurationInput, _ ...func(*s3sdk.Options)) (*s3sdk.PutBucketLifecycleConfigurationOutput, error) {
@@ -320,6 +321,10 @@ func (f *fakeS3) PutBucketLifecycleConfiguration(_ context.Context, in *s3sdk.Pu
 	f.lifecycleWrites++
 	b.hasLifecycle = true
 	b.lifecycleRules = in.LifecycleConfiguration.Rules
+	b.minTransition = in.TransitionDefaultMinimumObjectSize
+	if b.minTransition == "" {
+		b.minTransition = types.TransitionDefaultMinimumObjectSizeAllStorageClasses128k
+	}
 	return &s3sdk.PutBucketLifecycleConfigurationOutput{}, nil
 }
 
