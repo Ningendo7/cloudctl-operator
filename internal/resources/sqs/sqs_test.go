@@ -1191,6 +1191,47 @@ func TestEnsure_RefusesAFlippedFIFOWhileTheOldQueueIsStillTracked(t *testing.T) 
 	})
 }
 
+func TestEnsure_ANewDLQKeepsMessagesFor14DaysAndALaterChangeIsKept(t *testing.T) {
+	const retention = "MessageRetentionPeriod"
+	for _, fifo := range []bool{false, true} {
+		t.Run(fmt.Sprintf("fifo=%t", fifo), func(t *testing.T) {
+			client := newFakeSQS()
+			spec := &depsv1alpha1.SQSSpec{Resources: []depsv1alpha1.SQSQueueSpec{{Name: "orders", DLQ: true, FIFO: fifo}}}
+			ledger, err := Ensure(context.Background(), client, nil, nil, nil, "default", "checkout-service", "uid-1", spec, nil, nil, nil)
+			if err != nil {
+				t.Fatalf("Ensure() error = %v", err)
+			}
+
+			var dlq *fakeQueue
+			for name, q := range client.queues {
+				if _, redrives := q.attributes["RedrivePolicy"]; !redrives {
+					dlq = q
+				} else if got, set := q.attributes[retention]; set {
+					t.Errorf("source queue %s was created with retention %s, want SQS's default", name, got)
+				}
+			}
+			if dlq == nil {
+				t.Fatal("no dead-letter queue was created")
+			}
+			if got := dlq.attributes[retention]; got != "1209600" {
+				t.Errorf("dead-letter queue retention = %q, want 1209600", got)
+			}
+
+			dlq.attributes[retention] = "86400"
+			stale := metav1.NewTime(time.Now().Add(-2 * status.TrustWindow))
+			for i := range ledger {
+				ledger[i].LastVerifiedAt = &stale
+			}
+			if _, err := Ensure(context.Background(), client, nil, nil, nil, "default", "checkout-service", "uid-1", spec, ledger, nil, nil); err != nil {
+				t.Fatalf("Ensure() on the recheck error = %v", err)
+			}
+			if got := dlq.attributes[retention]; got != "86400" {
+				t.Errorf("a retention changed in AWS was rewritten to %q", got)
+			}
+		})
+	}
+}
+
 // SQS returns a RedrivePolicy in its own form, with maxReceiveCount a number
 // where the request quoted it. Compared as text, the two never match, and a
 // queue with a dead-letter queue would be rewritten on every pass.

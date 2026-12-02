@@ -49,6 +49,10 @@ const resourceType = "sqs"
 const awsAttrTrue = "true"
 const defaultMaxReceiveCount = int32(5)
 
+// dlqRetentionSeconds is SQS's maximum, 14 days. On a standard queue, time
+// spent in the source queue counts towards the DLQ's retention.
+const dlqRetentionSeconds = "1209600"
+
 type queueOptions struct {
 	deletionPolicy            depsv1alpha1.DeletionPolicy
 	force                     bool
@@ -58,6 +62,10 @@ type queueOptions struct {
 	visibilityTimeoutSeconds  *int32
 	redrivePolicy             *string
 	kmsKeyARN                 *string
+
+	// createRetentionSeconds is sent only when the queue is created, so a
+	// retention changed later in AWS is kept.
+	createRetentionSeconds string
 
 	// derivedFromKey/derivedRole, if both set, mean this queue's real AWS
 	// name must be built via DerivedResourceName (role hashed as its own
@@ -166,14 +174,15 @@ func ensureQueue(
 		// data, so a second key would add cost and complexity with no
 		// actual isolation benefit.
 		ledger, _, err = ensureSingleQueue(ctx, awsClient, namespace, crName, crUID, dlqName, queueOptions{
-			deletionPolicy:  q.DeletionPolicy,
-			force:           q.Force,
-			adopt:           q.Adopt,
-			fifo:            q.FIFO,
-			kmsKeyARN:       kmsKeyARN,
-			derivedFromKey:  q.Name,
-			derivedRole:     "dlq",
-			checkAdoptedKey: checkAdoptedKey,
+			deletionPolicy:         q.DeletionPolicy,
+			force:                  q.Force,
+			adopt:                  q.Adopt,
+			fifo:                   q.FIFO,
+			kmsKeyARN:              kmsKeyARN,
+			createRetentionSeconds: dlqRetentionSeconds,
+			derivedFromKey:         q.Name,
+			derivedRole:            "dlq",
+			checkAdoptedKey:        checkAdoptedKey,
 		}, ledger, recordEvent)
 		if err != nil {
 			return ledger, fmt.Errorf("dlq: %w", err)
@@ -415,13 +424,14 @@ func createQueue(
 	ledger []depsv1alpha1.ManagedResource,
 	recordEvent status.EventRecorder,
 ) ([]depsv1alpha1.ManagedResource, string, error) {
-	// Reuses desiredAttributes rather than building a second, separate
-	// map here - FifoQueue is the one attribute desiredAttributes
-	// deliberately excludes (immutable after creation, so it's only
-	// ever relevant on this create path, never drift-corrected).
+	// FifoQueue can't change after creation, and retention is left alone
+	// after it, so neither is in desiredAttributes.
 	attrs := desiredAttributes(opts)
 	if opts.fifo {
 		attrs["FifoQueue"] = awsAttrTrue
+	}
+	if opts.createRetentionSeconds != "" {
+		attrs[string(types.QueueAttributeNameMessageRetentionPeriod)] = opts.createRetentionSeconds
 	}
 
 	createOut, cErr := awsClient.CreateQueue(ctx, &sqs.CreateQueueInput{
