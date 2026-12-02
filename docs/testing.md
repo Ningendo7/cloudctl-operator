@@ -156,7 +156,7 @@ real `db.t4g.micro` instance and walks the whole lifecycle (ownership tags,
 credentials delivery, drift correction, ingress grant and revoke, adoption,
 cluster handover, the storage alarm's metric, credential rotation, the
 final-snapshot safety net, storage growth), taking
-about 12 to 15 minutes including teardown and costing a few cents. `make
+about 16 minutes including teardown and costing a few cents. `make
 test-live` allows 45 minutes for the package. It needs a
 pre-existing DB subnet group (`RDS_LIVE_TEST_SUBNET_GROUP`) and optionally an
 existing enabled KMS key (`RDS_LIVE_TEST_KMS_KEY_ARN`, never modified by the
