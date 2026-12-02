@@ -60,6 +60,7 @@ import (
 	depsv1alpha1 "github.com/Ningendo7/cloudctl-operator/api/v1alpha1"
 	cloudctlaws "github.com/Ningendo7/cloudctl-operator/internal/aws"
 	"github.com/Ningendo7/cloudctl-operator/internal/policycheck"
+	"github.com/Ningendo7/cloudctl-operator/internal/resources/lifecycletest"
 	"github.com/Ningendo7/cloudctl-operator/internal/status"
 )
 
@@ -282,9 +283,13 @@ func putLegacyKeyPolicy(t *testing.T, client *kms.Client, keyARN, account string
 }
 
 func TestLive_Ensure_CreatesRealKeyWithAliasTagsAndRotation(t *testing.T) {
-	client := newLiveClient(t)
+	cfg := skipUnlessLiveAWSCredentials(t)
+	client := kms.NewFromConfig(cfg)
 	ctx := context.Background()
 	namespace, crName := "live", liveUniqueSuffix(t)
+	writes := &lifecycletest.WriteRecorder{}
+	recorded := kms.NewFromConfig(writes.Config(cfg))
+	lifecycletest.SetRealDefaultTags(t)
 
 	spec := &depsv1alpha1.KMSSpec{Resources: []depsv1alpha1.KMSKeySpec{
 		{Name: "primary", DeletionPolicy: depsv1alpha1.DeletionPolicyDelete},
@@ -341,7 +346,25 @@ func TestLive_Ensure_CreatesRealKeyWithAliasTagsAndRotation(t *testing.T) {
 	if strings.Contains(policy, sidSNSDelivery) || strings.Contains(policy, sidCloudWatchAlarms) {
 		t.Errorf("a new key was given service statements: %s", policy)
 	}
-	policycheck.ValidatePolicy(t, skipUnlessLiveAWSCredentials(t), policycheck.ResourcePolicy, policycheck.NoResourceType, policy)
+
+	// On this key, so the live tests leave no other one pending deletion.
+	lifecycletest.RunReal(t, lifecycletest.RealResource{
+		UID: "uid-1", Writes: writes,
+		Ensure: func(ctx context.Context) error {
+			for i := range ledger {
+				ledger[i].LastVerifiedAt = nil
+			}
+			var err error
+			ledger, err = Ensure(ctx, recorded, namespace, crName, "uid-1", spec, ledger, nil, nil)
+			return err
+		},
+		Tags: func(ctx context.Context) (map[string]string, error) {
+			tags, err := listAllResourceTags(ctx, client, entry.ARN)
+			return tagsToMap(tags), err
+		},
+	})
+
+	policycheck.ValidatePolicy(t, cfg, policycheck.ResourcePolicy, policycheck.NoResourceType, policy)
 }
 
 func TestLive_Ensure_AdoptsRealUntaggedKeyWhenRequested(t *testing.T) {

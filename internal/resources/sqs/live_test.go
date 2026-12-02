@@ -57,6 +57,7 @@ import (
 	"github.com/Ningendo7/cloudctl-operator/internal/livetest"
 	"github.com/Ningendo7/cloudctl-operator/internal/policycheck"
 	kmspkg "github.com/Ningendo7/cloudctl-operator/internal/resources/kms"
+	"github.com/Ningendo7/cloudctl-operator/internal/resources/lifecycletest"
 	snspkg "github.com/Ningendo7/cloudctl-operator/internal/resources/sns"
 	"github.com/Ningendo7/cloudctl-operator/internal/status"
 )
@@ -1367,4 +1368,47 @@ func withTrustExpired(ledger []depsv1alpha1.ManagedResource) []depsv1alpha1.Mana
 		out[i].LastVerifiedAt = &past
 	}
 	return out
+}
+
+func TestLive_ClusterTagsAndIdlePass(t *testing.T) {
+	cfg := skipUnlessLiveAWSCredentials(t)
+	plain := sqs.NewFromConfig(cfg)
+	namespace, crName := "live", liveUniqueSuffix(t)
+	queueName := cloudctlaws.ResourceName(namespace, crName, "sqs", "orders", 80)
+	t.Cleanup(func() {
+		for _, name := range []string{queueName, cloudctlaws.DerivedResourceName(namespace, crName, "sqs", 80, "orders", "dlq")} {
+			if out, err := plain.GetQueueUrl(context.Background(), &sqs.GetQueueUrlInput{QueueName: &name}); err == nil {
+				_, _ = plain.DeleteQueue(context.Background(), &sqs.DeleteQueueInput{QueueUrl: out.QueueUrl})
+			}
+		}
+	})
+	// Fetched before RunReal sets a cluster, which would claim the key for it.
+	key := livetest.SharedKey(t, cfg)
+	spec := &depsv1alpha1.SQSSpec{Resources: []depsv1alpha1.SQSQueueSpec{{
+		Name: "orders", DLQ: true, DeletionPolicy: depsv1alpha1.DeletionPolicyDelete, Force: true,
+		Overrides:  &depsv1alpha1.SQSOverrides{VisibilityTimeoutSeconds: aws.Int32(45)},
+		Encryption: &depsv1alpha1.EncryptionSpec{KMSKeyRef: livetest.SharedKeyName},
+	}}}
+
+	writes := &lifecycletest.WriteRecorder{}
+	recorded := writes.Config(cfg)
+	client, kmsClient := sqs.NewFromConfig(recorded), kms.NewFromConfig(recorded)
+	lifecycletest.RunReal(t, lifecycletest.RealResource{
+		UID: "uid-1", Writes: writes,
+		Ensure: func(ctx context.Context) error {
+			_, err := Ensure(ctx, client, kmsClient, nil, nil, namespace, crName, "uid-1", spec, []depsv1alpha1.ManagedResource{key}, nil, nil)
+			return err
+		},
+		Tags: func(ctx context.Context) (map[string]string, error) {
+			url, err := plain.GetQueueUrl(ctx, &sqs.GetQueueUrlInput{QueueName: &queueName})
+			if err != nil {
+				return nil, err
+			}
+			out, err := plain.ListQueueTags(ctx, &sqs.ListQueueTagsInput{QueueUrl: url.QueueUrl})
+			if err != nil {
+				return nil, err
+			}
+			return out.Tags, nil
+		},
+	})
 }

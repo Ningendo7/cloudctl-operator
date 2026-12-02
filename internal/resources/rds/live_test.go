@@ -48,6 +48,8 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/service/cloudwatch"
+	cwtypes "github.com/aws/aws-sdk-go-v2/service/cloudwatch/types"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
 	"github.com/aws/aws-sdk-go-v2/service/kms"
@@ -63,6 +65,7 @@ import (
 	depsv1alpha1 "github.com/Ningendo7/cloudctl-operator/api/v1alpha1"
 	cloudctlaws "github.com/Ningendo7/cloudctl-operator/internal/aws"
 	"github.com/Ningendo7/cloudctl-operator/internal/reasons"
+	"github.com/Ningendo7/cloudctl-operator/internal/resources/lifecycletest"
 	"github.com/Ningendo7/cloudctl-operator/internal/status"
 )
 
@@ -190,10 +193,13 @@ func TestLive_Ensure_FullInstanceLifecycle(t *testing.T) {
 	subnetGroup := liveSubnetGroupName(t)
 	ctx := context.Background()
 
-	rdsClient := rds.NewFromConfig(cfg)
-	ec2Client := ec2.NewFromConfig(cfg)
-	kmsClient := kms.NewFromConfig(cfg)
+	writes := &lifecycletest.WriteRecorder{}
+	recorded := writes.Config(cfg)
+	rdsClient := rds.NewFromConfig(recorded)
+	ec2Client := ec2.NewFromConfig(recorded)
+	kmsClient := kms.NewFromConfig(recorded)
 	smClient := secretsmanager.NewFromConfig(cfg)
+	lifecycletest.SetRealDefaultTags(t)
 
 	callerID, err := sts.NewFromConfig(cfg).GetCallerIdentity(ctx, &sts.GetCallerIdentityInput{})
 	if err != nil {
@@ -236,6 +242,8 @@ func TestLive_Ensure_FullInstanceLifecycle(t *testing.T) {
 		ApplyImmediately: true,
 		DeletionPolicy:   depsv1alpha1.DeletionPolicyDelete,
 		Encryption:       encryption,
+		// Off, so that turning them on later is a change to wait for.
+		Backup: &depsv1alpha1.RDSBackupSpec{Enabled: false},
 	}}}
 
 	if ledger, err = Ensure(ctx, rdsClient, kmsClient, ec2Client, k8sClient, namespace, crName, "uid-1", region, accountID, spec, ledger, nil, nil); err != nil {
@@ -342,10 +350,10 @@ func TestLive_Ensure_FullInstanceLifecycle(t *testing.T) {
 	})
 
 	t.Run("attribute drift correction", func(t *testing.T) {
-		spec.Resources[0].Backup = &depsv1alpha1.RDSBackupSpec{Enabled: true}
+		spec.Resources[0].Backup = nil
 		if ledger, err = Ensure(ctx, rdsClient, kmsClient, ec2Client, k8sClient, namespace, crName, "uid-1", region, accountID, spec, ledger, nil, nil); err != nil {
 			if !isRetryableStillProvisioning(err) {
-				t.Fatalf("Ensure() (modify backup retention) error = %v", err)
+				t.Fatalf("Ensure() (backup omitted) error = %v", err)
 			}
 		}
 		waitForInstanceStatus(t, rdsClient, instanceID, []string{"available"}, true, 10*time.Minute)
@@ -354,19 +362,21 @@ func TestLive_Ensure_FullInstanceLifecycle(t *testing.T) {
 			t.Fatalf("DescribeDBInstances() error = %v", err)
 		}
 		if aws.ToInt32(describeOut.DBInstances[0].BackupRetentionPeriod) != defaultBackupRetentionDays {
-			t.Errorf("expected ModifyDBInstance to have actually applied the new backup retention, got %d", aws.ToInt32(describeOut.DBInstances[0].BackupRetentionPeriod))
+			t.Errorf("expected backups on by default once backup is omitted, got %d days", aws.ToInt32(describeOut.DBInstances[0].BackupRetentionPeriod))
 		}
 
+		spec.Resources[0].Backup = &depsv1alpha1.RDSBackupSpec{Enabled: false}
+		ledger, err = Ensure(ctx, rdsClient, kmsClient, ec2Client, k8sClient, namespace, crName, "uid-1", region, accountID, spec, ledger, nil, nil)
 		spec.Resources[0].Backup = nil
-		if ledger, err = Ensure(ctx, rdsClient, kmsClient, ec2Client, k8sClient, namespace, crName, "uid-1", region, accountID, spec, ledger, nil, nil); err != nil {
-			t.Fatalf("Ensure() (backup omitted) error = %v", err)
+		if err != nil {
+			t.Fatalf("Ensure() (backup turned off) error = %v", err)
 		}
 		describeOut, err = rdsClient.DescribeDBInstances(ctx, &rds.DescribeDBInstancesInput{DBInstanceIdentifier: &instanceID})
 		if err != nil {
 			t.Fatalf("DescribeDBInstances() error = %v", err)
 		}
 		if got := aws.ToInt32(describeOut.DBInstances[0].BackupRetentionPeriod); got != defaultBackupRetentionDays {
-			t.Errorf("omitting backup from spec must not turn backups off, retention is now %d", got)
+			t.Errorf("backup.enabled: false must not turn backups off, retention is now %d", got)
 		}
 	})
 
@@ -546,6 +556,56 @@ func TestLive_Ensure_FullInstanceLifecycle(t *testing.T) {
 		}
 		if !cloudctlaws.IsOwnedBy(tags, namespace, crName, "uid-1") {
 			t.Errorf("expected the real instance to be re-tagged as owned after adoption, got %+v", tags)
+		}
+	})
+
+	// On the outer t: the rest of the test runs as the cluster it ends on.
+	lifecycletest.RunReal(t, lifecycletest.RealResource{
+		UID: "uid-1", Writes: writes,
+		Ensure: func(ctx context.Context) error {
+			for i := range ledger {
+				if ledger[i].Type != "kms" {
+					ledger[i].LastVerifiedAt = nil
+				}
+			}
+			var err error
+			ledger, err = Ensure(ctx, rdsClient, kmsClient, ec2Client, k8sClient, namespace, crName, "uid-1", region, accountID, spec, ledger, nil, nil)
+			return err
+		},
+		Tags: func(ctx context.Context) (map[string]string, error) {
+			out, err := rdsClient.ListTagsForResource(ctx, &rds.ListTagsForResourceInput{ResourceName: &entry.ARN})
+			if err != nil {
+				return nil, err
+			}
+			return tagsToMap(out.TagList), nil
+		},
+	})
+
+	t.Run("the metric the storage alarm watches is published", func(t *testing.T) {
+		cwClient := cloudwatch.NewFromConfig(cfg)
+		deadline := time.Now().Add(10 * time.Minute)
+		for {
+			out, err := cwClient.GetMetricStatistics(ctx, &cloudwatch.GetMetricStatisticsInput{
+				Namespace: aws.String("AWS/RDS"), MetricName: aws.String("FreeStorageSpace"),
+				Dimensions: []cwtypes.Dimension{{Name: aws.String("DBInstanceIdentifier"), Value: aws.String(cloudctlaws.DBInstanceIdentifier(namespace, crName, resourceName))}},
+				StartTime:  aws.Time(time.Now().Add(-30 * time.Minute)), EndTime: aws.Time(time.Now()),
+				Period: aws.Int32(300), Statistics: []cwtypes.Statistic{cwtypes.StatisticMinimum},
+			})
+			if err != nil {
+				t.Fatalf("GetMetricStatistics() error = %v", err)
+			}
+			if len(out.Datapoints) > 0 {
+				// In bytes: the alarm's threshold would be far off in any other unit.
+				allocated := float64(spec.Resources[0].AllocatedStorage) * (1 << 30)
+				if free := aws.ToFloat64(out.Datapoints[0].Minimum); free < allocated/10 || free > allocated {
+					t.Errorf("a new instance with %.0f bytes allocated reports %.0f free", allocated, free)
+				}
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("no FreeStorageSpace datapoint for the instance: its storage alarm would never have data")
+			}
+			time.Sleep(20 * time.Second)
 		}
 	})
 

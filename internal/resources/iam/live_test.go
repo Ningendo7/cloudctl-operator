@@ -50,6 +50,7 @@ import (
 	depsv1alpha1 "github.com/Ningendo7/cloudctl-operator/api/v1alpha1"
 	cloudctlaws "github.com/Ningendo7/cloudctl-operator/internal/aws"
 	"github.com/Ningendo7/cloudctl-operator/internal/policycheck"
+	"github.com/Ningendo7/cloudctl-operator/internal/resources/lifecycletest"
 )
 
 const (
@@ -406,4 +407,28 @@ func TestLive_ConcurrentRoleChangesFailWithRetryableErrors(t *testing.T) {
 			t.Errorf("the operator would not retry this failure: %v", err)
 		}
 	}
+}
+
+func TestLive_ClusterTagsAndIdlePass(t *testing.T) {
+	cfg, _ := skipUnlessLiveAWSCredentials(t)
+	plain := iam.NewFromConfig(cfg)
+	namespace, crName := "live", liveUniqueSuffix(t)
+	cr := crWithOneOwnedQueue(namespace, crName, "uid-1")
+	name := roleName(namespace, crName)
+	t.Cleanup(func() { deleteRoleIfExists(t, plain, name) })
+
+	writes := &lifecycletest.WriteRecorder{}
+	client := iam.NewFromConfig(writes.Config(cfg))
+	settings := RoleSettings{OIDCProviderARN: liveOIDCProviderARN, OIDCProviderURL: liveOIDCProviderURL}
+	lifecycletest.RunReal(t, lifecycletest.RealResource{
+		UID: "uid-1", Writes: writes,
+		Ensure: func(ctx context.Context) error {
+			_, _, err := Ensure(ctx, client, nil, settings, cr, cr.Status.ManagedResources)
+			return err
+		},
+		Tags: func(ctx context.Context) (map[string]string, error) {
+			tags, err := listAllRoleTags(ctx, plain, name)
+			return tagsToMap(tags), err
+		},
+	})
 }

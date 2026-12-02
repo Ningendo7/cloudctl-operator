@@ -134,6 +134,12 @@ in the relevant package, not logged here — `git log` and
 [aws-assumptions.md](aws-assumptions.md) are the record of what's actually
 been confirmed against real AWS and when.
 
+Each service also takes one resource through `lifecycletest.RunReal`: default
+tags, the claim for a cluster, the handover to another, and a pass that must
+write nothing. It sets the process's cluster, so fetch the shared KMS key
+before calling it. Alarms, which are claimed only when they change, have their
+own version.
+
 The dedicated-key path (every other type's `encryption.enabled`) is exercised
 end to end through the sqs, sns, s3 and dynamodb live tests, including its
 delete path, which schedules deletion directly with a real
@@ -148,7 +154,8 @@ RDS is live-only: LocalStack's community edition doesn't implement it, so
 there is no integration or e2e tier for it. Its long test creates one
 real `db.t4g.micro` instance and walks the whole lifecycle (ownership tags,
 credentials delivery, drift correction, ingress grant and revoke, adoption,
-credential rotation, the final-snapshot safety net, storage growth), taking
+cluster handover, the storage alarm's metric, credential rotation, the
+final-snapshot safety net, storage growth), taking
 about 12 to 15 minutes including teardown and costing a few cents. `make
 test-live` allows 45 minutes for the package. It needs a
 pre-existing DB subnet group (`RDS_LIVE_TEST_SUBNET_GROUP`) and optionally an

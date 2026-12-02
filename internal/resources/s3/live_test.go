@@ -41,6 +41,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/service/kms"
 	s3sdk "github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
@@ -51,6 +52,7 @@ import (
 	"github.com/Ningendo7/cloudctl-operator/internal/awspolicy"
 	"github.com/Ningendo7/cloudctl-operator/internal/livetest"
 	"github.com/Ningendo7/cloudctl-operator/internal/policycheck"
+	"github.com/Ningendo7/cloudctl-operator/internal/resources/lifecycletest"
 	"github.com/Ningendo7/cloudctl-operator/internal/status"
 )
 
@@ -1023,4 +1025,32 @@ func expireTrust(ledger []depsv1alpha1.ManagedResource) []depsv1alpha1.ManagedRe
 		out[i].LastVerifiedAt = &past
 	}
 	return out
+}
+
+func TestLive_ClusterTagsAndIdlePass(t *testing.T) {
+	cfg := skipUnlessLiveAWSCredentials(t)
+	plain := s3sdk.NewFromConfig(cfg)
+	region, accountID := liveRegionAndAccount(t, cfg)
+	namespace, crName := "live", liveUniqueSuffix(t)
+	bucket := bucketName(namespace, crName, "receipts", accountID)
+	t.Cleanup(func() { deleteBucketIfExists(t, plain, bucket) })
+	// Fetched before RunReal sets a cluster, which would claim the key for it.
+	key := livetest.SharedKey(t, cfg)
+	spec := &depsv1alpha1.S3Spec{Resources: []depsv1alpha1.S3BucketSpec{{
+		Name: "receipts", DeletionPolicy: depsv1alpha1.DeletionPolicyDelete, Force: true,
+		Backup:     &depsv1alpha1.S3BackupSpec{Enabled: true},
+		Encryption: &depsv1alpha1.EncryptionSpec{KMSKeyRef: livetest.SharedKeyName},
+	}}}
+
+	writes := &lifecycletest.WriteRecorder{}
+	recorded := writes.Config(cfg)
+	client, kmsClient := s3sdk.NewFromConfig(recorded), kms.NewFromConfig(recorded)
+	lifecycletest.RunReal(t, lifecycletest.RealResource{
+		UID: "uid-1", Writes: writes,
+		Ensure: func(ctx context.Context) error {
+			_, err := Ensure(ctx, client, kmsClient, nil, namespace, crName, "uid-1", region, accountID, spec, []depsv1alpha1.ManagedResource{key}, nil, nil)
+			return err
+		},
+		Tags: func(ctx context.Context) (map[string]string, error) { return readBucketTags(ctx, plain, bucket) },
+	})
 }
