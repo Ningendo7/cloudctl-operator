@@ -42,6 +42,7 @@ var iamPrefix = map[string]string{
 	"RDS":                       "rds",
 	"EC2 (RDS security groups)": "ec2",
 	"Secrets Manager (RDS)":     "secretsmanager",
+	"EKS (pod security groups)": "eks",
 }
 
 // TestLive_PermissionsTableIsAPolicyAWSRecognises turns docs/threat-model.md's

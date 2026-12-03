@@ -52,6 +52,7 @@ import (
 	cloudctlaws "github.com/Ningendo7/cloudctl-operator/internal/aws"
 	"github.com/Ningendo7/cloudctl-operator/internal/livetest"
 	"github.com/Ningendo7/cloudctl-operator/internal/reasons"
+	"github.com/Ningendo7/cloudctl-operator/internal/resources/lifecycletest"
 	"github.com/Ningendo7/cloudctl-operator/internal/status"
 )
 
@@ -173,6 +174,18 @@ func retryWhileRetryable(t *testing.T, timeout time.Duration, fn func() error) e
 	}
 }
 
+// ensureSettled runs Ensure on a table that just became ACTIVE. Point-in-time
+// recovery is on by default, and for a moment AWS refuses to turn it on.
+func ensureSettled(t *testing.T, client *dynamodb.Client, namespace, crName, uid string, spec *depsv1alpha1.DynamoDBSpec, ledger []depsv1alpha1.ManagedResource) ([]depsv1alpha1.ManagedResource, error) {
+	t.Helper()
+	err := retryWhileRetryable(t, 2*time.Minute, func() error {
+		var err error
+		ledger, err = Ensure(context.Background(), client, nil, nil, namespace, crName, uid, spec, ledger, nil, nil)
+		return err
+	})
+	return ledger, err
+}
+
 // TestLive_Ensure_CreatesRealTableAsyncAndBecomesActiveWithTags guards the
 // CREATING-then-ACTIVE lifecycle end to end against real AWS timing: the
 // first Ensure call must record a ledger entry immediately (before the
@@ -207,7 +220,7 @@ func TestLive_Ensure_CreatesRealTableAsyncAndBecomesActiveWithTags(t *testing.T)
 
 	waitForTableActive(t, client, tableName, 3*time.Minute)
 
-	ledger, err = Ensure(ctx, client, nil, nil, namespace, crName, "uid-1", spec, ledger, nil, nil)
+	ledger, err = ensureSettled(t, client, namespace, crName, "uid-1", spec, ledger)
 	if err != nil {
 		t.Fatalf("second Ensure() (once ACTIVE) error = %v", err)
 	}
@@ -285,7 +298,7 @@ func TestLive_Ensure_SwitchesAProvisionedTableToPayPerRequestAndRefusesTheWayBac
 	}}}
 	ledger, _ := Ensure(ctx, client, nil, nil, namespace, crName, "uid-1", spec, nil, nil, nil)
 	waitForTableActive(t, client, tableName, 3*time.Minute)
-	ledger, err := Ensure(ctx, client, nil, nil, namespace, crName, "uid-1", spec, ledger, nil, nil)
+	ledger, err := ensureSettled(t, client, namespace, crName, "uid-1", spec, ledger)
 	if err != nil {
 		t.Fatalf("Ensure() (once ACTIVE, provisioned) error = %v", err)
 	}
@@ -422,8 +435,8 @@ func assertPITRIsRaiseOnly(t *testing.T, client *dynamodb.Client, namespace, crN
 
 	spec.Resources[0].Backup = nil
 	ensure("with backup dropped", nil)
-	if on, days := recoveryDays(); !on || days != longer {
-		t.Errorf("after backup was dropped, PITR enabled = %v for %d days, want it left on for %d", on, days, longer)
+	if on, days := recoveryDays(); !on || days != defaultPITRRetentionDays {
+		t.Errorf("after backup was dropped, PITR enabled = %v for %d days, want the default %d", on, days, defaultPITRRetentionDays)
 	}
 }
 
@@ -446,7 +459,7 @@ func TestLive_Ensure_NewTableIsDeletionProtectedAndCleanupLiftsItBeforeDeleting(
 	}}
 	ledger, _ := Ensure(ctx, client, nil, nil, namespace, crName, "uid-1", spec, nil, nil, nil)
 	waitForTableActive(t, client, tableName, 3*time.Minute)
-	ledger, err := Ensure(ctx, client, nil, nil, namespace, crName, "uid-1", spec, ledger, nil, nil)
+	ledger, err := ensureSettled(t, client, namespace, crName, "uid-1", spec, ledger)
 	if err != nil {
 		t.Fatalf("Ensure() (once ACTIVE) error = %v", err)
 	}
@@ -500,7 +513,7 @@ func TestLive_Ensure_SharedKMSKeyEncryptsRealTable(t *testing.T) {
 	}
 
 	waitForTableActive(t, client, tableName, 3*time.Minute)
-	if _, err = Ensure(ctx, client, nil, nil, namespace, crName, "uid-1", spec, ledger, nil, nil); err != nil {
+	if _, err = ensureSettled(t, client, namespace, crName, "uid-1", spec, ledger); err != nil {
 		t.Fatalf("second Ensure() (once ACTIVE) error = %v", err)
 	}
 
@@ -560,7 +573,7 @@ func TestLive_Cleanup_BlocksDeletingTableWithARealItemThenSucceedsOnceEmpty(t *t
 	}}
 	ledger, _ := Ensure(ctx, client, nil, nil, namespace, crName, "uid-1", spec, nil, nil, nil)
 	waitForTableActive(t, client, tableName, 3*time.Minute)
-	ledger, err := Ensure(ctx, client, nil, nil, namespace, crName, "uid-1", spec, ledger, nil, nil)
+	ledger, err := ensureSettled(t, client, namespace, crName, "uid-1", spec, ledger)
 	if err != nil {
 		t.Fatalf("Ensure() (once ACTIVE) error = %v", err)
 	}
@@ -621,15 +634,17 @@ func TestLive_Cleanup_APendingTableRefusesNewItemsButCanBeDrained(t *testing.T) 
 	declared := &depsv1alpha1.DynamoDBSpec{Resources: []depsv1alpha1.DynamoDBTableSpec{tableSpec}}
 	ledger, _ := Ensure(ctx, client, nil, nil, namespace, crName, "uid-1", declared, nil, nil, nil)
 	waitForTableActive(t, client, tableName, 3*time.Minute)
-	ledger, err := Ensure(ctx, client, nil, nil, namespace, crName, "uid-1", declared, ledger, nil, nil)
+	ledger, err := ensureSettled(t, client, namespace, crName, "uid-1", declared, ledger)
 	if err != nil {
 		t.Fatalf("Ensure() (once ACTIVE) error = %v", err)
 	}
 	item := func(id string) map[string]types.AttributeValue {
 		return map[string]types.AttributeValue{"id": &types.AttributeValueMemberS{Value: id}}
 	}
-	if _, err := client.PutItem(ctx, &dynamodb.PutItemInput{TableName: &tableName, Item: item("old")}); err != nil {
-		t.Fatalf("real PutItem() before the table is pending error = %v", err)
+	for _, id := range []string{"old", "old-partiql"} {
+		if _, err := client.PutItem(ctx, &dynamodb.PutItemInput{TableName: &tableName, Item: item(id)}); err != nil {
+			t.Fatalf("real PutItem() before the table is pending error = %v", err)
+		}
 	}
 
 	ledger, _, err = Cleanup(ctx, client, namespace, crName, "uid-1", &depsv1alpha1.DynamoDBSpec{}, ledger, false, false, nil)
@@ -653,9 +668,7 @@ func TestLive_Cleanup_APendingTableRefusesNewItemsButCanBeDrained(t *testing.T) 
 		}
 		t.Fatalf("a new item was still accepted by a table waiting to be deleted (last PutItem error: %v); the table's policy reads %q (error %v)", putErr, policyText, policyErr)
 	}
-	if _, err := writer.DeleteItem(ctx, &dynamodb.DeleteItemInput{TableName: &tableName, Key: item("old")}); err != nil {
-		t.Fatalf("real DeleteItem() on a pending table error = %v: it must stay possible to drain it", err)
-	}
+	assertPendingTableOnlyDrains(t, writer, tableName, item)
 
 	// Declared again: the policy goes, and writes work again.
 	if !waitFor(func() bool {
@@ -685,6 +698,63 @@ func TestLive_Cleanup_APendingTableRefusesNewItemsButCanBeDrained(t *testing.T) 
 		ledger, _, cleanupErr = Cleanup(ctx, client, namespace, crName, "uid-1", declared, ledger, false, false, nil)
 		return cleanupErr
 	})
+}
+
+// assertPendingTableOnlyDrains tries every other way to add data to a table
+// that already refuses PutItem, then both ways to delete from it. It expects
+// the items "old" and "old-partiql".
+func assertPendingTableOnlyDrains(t *testing.T, writer *dynamodb.Client, tableName string, item func(string) map[string]types.AttributeValue) {
+	t.Helper()
+	ctx := context.Background()
+	statement := func(text string, parameters ...string) error {
+		values := make([]types.AttributeValue, 0, len(parameters))
+		for _, p := range parameters {
+			values = append(values, &types.AttributeValueMemberS{Value: p})
+		}
+		_, err := writer.ExecuteStatement(ctx, &dynamodb.ExecuteStatementInput{Statement: &text, Parameters: values})
+		return err
+	}
+	for name, write := range map[string]func() error{
+		"UpdateItem": func() error {
+			_, err := writer.UpdateItem(ctx, &dynamodb.UpdateItemInput{
+				TableName: &tableName, Key: item("new-update"), UpdateExpression: aws.String("SET note = :n"),
+				ExpressionAttributeValues: map[string]types.AttributeValue{":n": &types.AttributeValueMemberS{Value: "x"}},
+			})
+			return err
+		},
+		"BatchWriteItem": func() error {
+			_, err := writer.BatchWriteItem(ctx, &dynamodb.BatchWriteItemInput{RequestItems: map[string][]types.WriteRequest{
+				tableName: {{PutRequest: &types.PutRequest{Item: item("new-batch")}}},
+			}})
+			return err
+		},
+		"PartiQL INSERT": func() error {
+			err := statement(fmt.Sprintf(`INSERT INTO "%s" VALUE {'id': ?}`, tableName), "new-partiql")
+			// An earlier try, before the policy was in force, already added it.
+			if _, ok := errors.AsType[*types.DuplicateItemException](err); ok {
+				return nil
+			}
+			return err
+		},
+		"PartiQL UPDATE": func() error {
+			return statement(fmt.Sprintf(`UPDATE "%s" SET note = ? WHERE id = ?`, tableName), "x", "old")
+		},
+	} {
+		var err error
+		if !waitFor(func() bool {
+			err = write()
+			return err != nil && strings.Contains(err.Error(), "AccessDenied")
+		}, 2*time.Minute) {
+			t.Errorf("%s on a pending table error = %v, want AccessDenied", name, err)
+		}
+	}
+
+	if _, err := writer.DeleteItem(ctx, &dynamodb.DeleteItemInput{TableName: &tableName, Key: item("old")}); err != nil {
+		t.Errorf("real DeleteItem() on a pending table error = %v: it must stay possible to drain it", err)
+	}
+	if err := statement(fmt.Sprintf(`DELETE FROM "%s" WHERE id = ?`, tableName), "old-partiql"); err != nil {
+		t.Errorf("real PartiQL DELETE on a pending table error = %v: it must stay possible to drain it", err)
+	}
 }
 
 // cleanupUntilDone runs cleanup until it stops failing. Lifting deletion
@@ -743,7 +813,7 @@ func TestLive_Ensure_RefusesTableOwnedByADifferentRealCR(t *testing.T) {
 	}}
 	ledger, _ := Ensure(ctx, client, nil, nil, namespace, crName, "owner-uid", ownerSpec, nil, nil, nil)
 	waitForTableActive(t, client, tableName, 3*time.Minute)
-	if _, err := Ensure(ctx, client, nil, nil, namespace, crName, "owner-uid", ownerSpec, ledger, nil, nil); err != nil {
+	if _, err := ensureSettled(t, client, namespace, crName, "owner-uid", ownerSpec, ledger); err != nil {
 		t.Fatalf("Ensure() (establishing the real owner, once ACTIVE) error = %v", err)
 	}
 
@@ -778,7 +848,7 @@ func TestLive_Cleanup_RetainedTableIsLetGoAndAMissingOneIsGone(t *testing.T) {
 		}
 	}
 	waitForTableActive(t, client, tableName, 3*time.Minute)
-	if ledger, err = Ensure(ctx, client, nil, nil, namespace, crName, "uid-1", spec, ledger, nil, nil); err != nil {
+	if ledger, err = ensureSettled(t, client, namespace, crName, "uid-1", spec, ledger); err != nil {
 		t.Fatalf("second Ensure() error = %v", err)
 	}
 
@@ -843,7 +913,10 @@ func TestLive_Ensure_TakesOverATableFromAPreviousUID(t *testing.T) {
 		t.Fatal("expected a new UID to be refused without adopt-from-uid")
 	}
 	takeover := cloudctlaws.WithAdoptFromUID(ctx, "uid-1")
-	if _, err := Ensure(takeover, client, nil, nil, namespace, crName, "uid-2", spec, nil, nil, nil); err != nil {
+	if err := retryWhileRetryable(t, 2*time.Minute, func() error {
+		_, err := Ensure(takeover, client, nil, nil, namespace, crName, "uid-2", spec, nil, nil, nil)
+		return err
+	}); err != nil {
 		t.Fatalf("Ensure() (takeover) error = %v", err)
 	}
 	// Tag changes can take a few seconds to show.
@@ -902,4 +975,38 @@ func describedTableARN(t *testing.T, client *dynamodb.Client, tableName string) 
 		t.Fatalf("real DescribeTable() error = %v", err)
 	}
 	return aws.ToString(out.Table.TableArn)
+}
+
+func TestLive_ClusterTagsAndIdlePass(t *testing.T) {
+	cfg := skipUnlessLiveAWSCredentials(t)
+	plain := dynamodb.NewFromConfig(cfg)
+	region, accountID := liveRegionAndAccount(t, cfg)
+	namespace, crName := "live", liveUniqueSuffix(t)
+	tableName := cloudctlaws.ResourceName(namespace, crName, resourceType, "sessions", 255)
+	tableARN := "arn:aws:dynamodb:" + region + ":" + accountID + ":table/" + tableName
+	t.Cleanup(func() { deleteTableIfExists(t, plain, tableName) })
+	spec := &depsv1alpha1.DynamoDBSpec{Resources: []depsv1alpha1.DynamoDBTableSpec{
+		{Name: "sessions", PartitionKey: "id", DeletionPolicy: depsv1alpha1.DeletionPolicyDelete, Force: true},
+	}}
+
+	writes := &lifecycletest.WriteRecorder{}
+	client := dynamodb.NewFromConfig(writes.Config(cfg))
+	// The ledger is kept, as the reconciler keeps it, but always due for a
+	// check.
+	var ledger []depsv1alpha1.ManagedResource
+	lifecycletest.RunReal(t, lifecycletest.RealResource{
+		UID: "uid-1", Writes: writes,
+		Ensure: func(ctx context.Context) error {
+			for i := range ledger {
+				ledger[i].LastVerifiedAt = nil
+			}
+			var err error
+			ledger, err = Ensure(ctx, client, nil, nil, namespace, crName, "uid-1", spec, ledger, nil, nil)
+			return err
+		},
+		Tags: func(ctx context.Context) (map[string]string, error) {
+			tags, err := listAllTags(ctx, plain, tableARN)
+			return tagsToMap(tags), err
+		},
+	})
 }

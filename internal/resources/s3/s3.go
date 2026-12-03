@@ -333,7 +333,13 @@ func createBucketIfMissing(
 		// CreateBucketConfiguration is fine there.
 		input.CreateBucketConfiguration.LocationConstraint = types.BucketLocationConstraint(region)
 	}
-	if _, cErr := awsClient.CreateBucket(ctx, input); cErr != nil {
+	_, cErr := awsClient.CreateBucket(ctx, input)
+	// S3 can report a bucket created moments ago as missing. It exists and
+	// is in this account; the tag check that follows decides whose it is.
+	if _, owned := errors.AsType[*types.BucketAlreadyOwnedByYou](cErr); owned {
+		return nil
+	}
+	if cErr != nil {
 		return wrapAWSError(cErr, "creating bucket")
 	}
 	if recordEvent != nil {

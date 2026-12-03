@@ -57,6 +57,7 @@ import (
 	"github.com/Ningendo7/cloudctl-operator/internal/livetest"
 	"github.com/Ningendo7/cloudctl-operator/internal/policycheck"
 	kmspkg "github.com/Ningendo7/cloudctl-operator/internal/resources/kms"
+	"github.com/Ningendo7/cloudctl-operator/internal/resources/lifecycletest"
 	snspkg "github.com/Ningendo7/cloudctl-operator/internal/resources/sns"
 	"github.com/Ningendo7/cloudctl-operator/internal/status"
 )
@@ -106,6 +107,23 @@ func deleteQueueIfExists(t *testing.T, client *sqs.Client, namespace, crName, re
 		return
 	}
 	_, _ = client.DeleteQueue(context.Background(), &sqs.DeleteQueueInput{QueueUrl: urlOut.QueueUrl})
+}
+
+// deleteTopicAndSubscriptions unsubscribes everything from a topic, then
+// deletes it: SNS keeps a deleted topic's subscriptions.
+func deleteTopicAndSubscriptions(client *sns.Client, topicARN string) {
+	ctx := context.Background()
+	pages := sns.NewListSubscriptionsByTopicPaginator(client, &sns.ListSubscriptionsByTopicInput{TopicArn: &topicARN})
+	for pages.HasMorePages() {
+		page, err := pages.NextPage(ctx)
+		if err != nil {
+			break
+		}
+		for _, sub := range page.Subscriptions {
+			_, _ = client.Unsubscribe(ctx, &sns.UnsubscribeInput{SubscriptionArn: sub.SubscriptionArn})
+		}
+	}
+	_, _ = client.DeleteTopic(ctx, &sns.DeleteTopicInput{TopicArn: &topicARN})
 }
 
 func TestLive_Ensure_CreatesRealQueueWithAttributesAndTags(t *testing.T) {
@@ -967,7 +985,7 @@ func setupLiveSubscriptionFixture(t *testing.T) liveSubscriptionFixture {
 		t.Fatalf("real CreateTopic() (setup) error = %v", err)
 	}
 	topicARN := *createTopicOut.TopicArn
-	t.Cleanup(func() { _, _ = snsClient.DeleteTopic(context.Background(), &sns.DeleteTopicInput{TopicArn: &topicARN}) })
+	t.Cleanup(func() { deleteTopicAndSubscriptions(snsClient, topicARN) })
 
 	ref := depsv1alpha1.ConsumeRef{Namespace: "team-b", Name: "platform-service", ResourceName: "events"}
 	producer := newAuthorizedTopicProducer("team-b", "platform-service", "events", topicARN, "default", "checkout-service")
@@ -1165,7 +1183,7 @@ func TestLive_EnsureSubscriptions_DeliversThroughATopicAndQueueThatRefuseHTTP(t 
 	}}
 	// Registered before Ensure, which creates the topic before it can fail.
 	topicARN := cloudctlaws.TopicARN(cfg.Region, *identity.Account, cloudctlaws.ResourceName(namespace, crName, "sns", "events", 256))
-	t.Cleanup(func() { _, _ = snsClient.DeleteTopic(context.Background(), &sns.DeleteTopicInput{TopicArn: &topicARN}) })
+	t.Cleanup(func() { deleteTopicAndSubscriptions(snsClient, topicARN) })
 	topicLedger, err := snspkg.Ensure(ctx, snsClient, nil, namespace, crName, "uid-1", cfg.Region, *identity.Account, topicSpec, nil, nil, nil)
 	if err != nil {
 		t.Fatalf("sns Ensure() error = %v", err)
@@ -1270,7 +1288,7 @@ func TestLive_EnsureSubscriptions_TenSubscriptionsFitInTheQueuePolicy(t *testing
 			t.Fatalf("real CreateTopic() (setup) error = %v", err)
 		}
 		topicARN := *created.TopicArn
-		t.Cleanup(func() { _, _ = snsClient.DeleteTopic(context.Background(), &sns.DeleteTopicInput{TopicArn: &topicARN}) })
+		t.Cleanup(func() { deleteTopicAndSubscriptions(snsClient, topicARN) })
 		producerName := fmt.Sprintf("platform-%d", i)
 		producers = append(producers, newAuthorizedTopicProducer("team-b", producerName, "events", topicARN, "default", "checkout-service"))
 		refs = append(refs, depsv1alpha1.ConsumeRef{Namespace: "team-b", Name: producerName, ResourceName: "events"})
@@ -1367,4 +1385,47 @@ func withTrustExpired(ledger []depsv1alpha1.ManagedResource) []depsv1alpha1.Mana
 		out[i].LastVerifiedAt = &past
 	}
 	return out
+}
+
+func TestLive_ClusterTagsAndIdlePass(t *testing.T) {
+	cfg := skipUnlessLiveAWSCredentials(t)
+	plain := sqs.NewFromConfig(cfg)
+	namespace, crName := "live", liveUniqueSuffix(t)
+	queueName := cloudctlaws.ResourceName(namespace, crName, "sqs", "orders", 80)
+	t.Cleanup(func() {
+		for _, name := range []string{queueName, cloudctlaws.DerivedResourceName(namespace, crName, "sqs", 80, "orders", "dlq")} {
+			if out, err := plain.GetQueueUrl(context.Background(), &sqs.GetQueueUrlInput{QueueName: &name}); err == nil {
+				_, _ = plain.DeleteQueue(context.Background(), &sqs.DeleteQueueInput{QueueUrl: out.QueueUrl})
+			}
+		}
+	})
+	// Fetched before RunReal sets a cluster, which would claim the key for it.
+	key := livetest.SharedKey(t, cfg)
+	spec := &depsv1alpha1.SQSSpec{Resources: []depsv1alpha1.SQSQueueSpec{{
+		Name: "orders", DLQ: true, DeletionPolicy: depsv1alpha1.DeletionPolicyDelete, Force: true,
+		Overrides:  &depsv1alpha1.SQSOverrides{VisibilityTimeoutSeconds: aws.Int32(45)},
+		Encryption: &depsv1alpha1.EncryptionSpec{KMSKeyRef: livetest.SharedKeyName},
+	}}}
+
+	writes := &lifecycletest.WriteRecorder{}
+	recorded := writes.Config(cfg)
+	client, kmsClient := sqs.NewFromConfig(recorded), kms.NewFromConfig(recorded)
+	lifecycletest.RunReal(t, lifecycletest.RealResource{
+		UID: "uid-1", Writes: writes,
+		Ensure: func(ctx context.Context) error {
+			_, err := Ensure(ctx, client, kmsClient, nil, nil, namespace, crName, "uid-1", spec, []depsv1alpha1.ManagedResource{key}, nil, nil)
+			return err
+		},
+		Tags: func(ctx context.Context) (map[string]string, error) {
+			url, err := plain.GetQueueUrl(ctx, &sqs.GetQueueUrlInput{QueueName: &queueName})
+			if err != nil {
+				return nil, err
+			}
+			out, err := plain.ListQueueTags(ctx, &sqs.ListQueueTagsInput{QueueUrl: url.QueueUrl})
+			if err != nil {
+				return nil, err
+			}
+			return out.Tags, nil
+		},
+	})
 }

@@ -368,8 +368,11 @@ func verifyOrTakeOverKey(ctx context.Context, kmsClient kmsAPI, namespace, crNam
 	}
 	if !owned {
 		from, stale := cloudctlaws.PreviousOwner(tagMap, namespace, crName, crUID)
-		if !stale || !cloudctlaws.MayTransferFrom(ctx, from) {
+		if !stale {
 			return cloudctlaws.OwnershipLostError("KMS key", entry.Name, "manage it further")
+		}
+		if !cloudctlaws.MayTransferFrom(ctx, from) {
+			return cloudctlaws.PreviousIncarnationError("KMS key", entry.Name, from)
 		}
 	}
 	if _, err := kmsClient.TagResource(ctx, &kms.TagResourceInput{

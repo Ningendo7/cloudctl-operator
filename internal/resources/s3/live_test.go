@@ -35,12 +35,15 @@ package s3
 import (
 	"context"
 	"fmt"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/service/kms"
 	s3sdk "github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
@@ -51,6 +54,7 @@ import (
 	"github.com/Ningendo7/cloudctl-operator/internal/awspolicy"
 	"github.com/Ningendo7/cloudctl-operator/internal/livetest"
 	"github.com/Ningendo7/cloudctl-operator/internal/policycheck"
+	"github.com/Ningendo7/cloudctl-operator/internal/resources/lifecycletest"
 	"github.com/Ningendo7/cloudctl-operator/internal/status"
 )
 
@@ -1023,4 +1027,204 @@ func expireTrust(ledger []depsv1alpha1.ManagedResource) []depsv1alpha1.ManagedRe
 		out[i].LastVerifiedAt = &past
 	}
 	return out
+}
+
+func TestLive_ClusterTagsAndIdlePass(t *testing.T) {
+	cfg := skipUnlessLiveAWSCredentials(t)
+	plain := s3sdk.NewFromConfig(cfg)
+	region, accountID := liveRegionAndAccount(t, cfg)
+	namespace, crName := "live", liveUniqueSuffix(t)
+	bucket := bucketName(namespace, crName, "receipts", accountID)
+	t.Cleanup(func() { deleteBucketIfExists(t, plain, bucket) })
+	// Fetched before RunReal sets a cluster, which would claim the key for it.
+	key := livetest.SharedKey(t, cfg)
+	spec := &depsv1alpha1.S3Spec{Resources: []depsv1alpha1.S3BucketSpec{{
+		Name: "receipts", DeletionPolicy: depsv1alpha1.DeletionPolicyDelete, Force: true,
+		Backup:     &depsv1alpha1.S3BackupSpec{Enabled: true},
+		Encryption: &depsv1alpha1.EncryptionSpec{KMSKeyRef: livetest.SharedKeyName},
+	}}}
+
+	writes := &lifecycletest.WriteRecorder{}
+	recorded := writes.Config(cfg)
+	client, kmsClient := s3sdk.NewFromConfig(recorded), kms.NewFromConfig(recorded)
+	lifecycletest.RunReal(t, lifecycletest.RealResource{
+		UID: "uid-1", Writes: writes,
+		Ensure: func(ctx context.Context) error {
+			_, err := Ensure(ctx, client, kmsClient, nil, namespace, crName, "uid-1", region, accountID, spec, []depsv1alpha1.ManagedResource{key}, nil, nil)
+			return err
+		},
+		Tags: func(ctx context.Context) (map[string]string, error) { return readBucketTags(ctx, plain, bucket) },
+	})
+}
+
+// TestLive_Ensure_LifecycleRulesTheOperatorDidNotAddSurviveItsWrites gives a
+// bucket rules in shapes the operator never writes, next to its own rule, and
+// checks that S3 accepts them back unchanged each time the operator rewrites the
+// set: when it corrects its rule and when it removes it. S3 applies a lifecycle
+// change eventually, so every step waits for what it expects to read back.
+func TestLive_Ensure_LifecycleRulesTheOperatorDidNotAddSurviveItsWrites(t *testing.T) {
+	cfg := skipUnlessLiveAWSCredentials(t)
+	plain := s3sdk.NewFromConfig(cfg)
+	region, accountID := liveRegionAndAccount(t, cfg)
+	ctx := context.Background()
+	namespace, crName := "live", liveUniqueSuffix(t)
+	bucket := bucketName(namespace, crName, "receipts", accountID)
+	t.Cleanup(func() { deleteBucketIfExists(t, plain, bucket) })
+
+	writes := &lifecycletest.WriteRecorder{}
+	client := s3sdk.NewFromConfig(writes.Config(cfg))
+	spec := &depsv1alpha1.S3Spec{Resources: []depsv1alpha1.S3BucketSpec{{
+		Name: "receipts", DeletionPolicy: depsv1alpha1.DeletionPolicyDelete, Force: true,
+		Backup: &depsv1alpha1.S3BackupSpec{Enabled: true},
+	}}}
+	recordEvent, events := newEventCollector()
+	var ledger []depsv1alpha1.ManagedResource
+	ensure := func(step string) {
+		t.Helper()
+		var err error
+		if ledger, err = Ensure(ctx, client, nil, nil, namespace, crName, "uid-1", region, accountID, spec, ledger, nil, recordEvent); err != nil {
+			t.Fatalf("Ensure() %s error = %v", step, err)
+		}
+	}
+	read := func() (map[string]types.LifecycleRule, types.TransitionDefaultMinimumObjectSize) {
+		out, err := plain.GetBucketLifecycleConfiguration(ctx, &s3sdk.GetBucketLifecycleConfigurationInput{Bucket: &bucket})
+		if isNoSuchLifecycleConfiguration(err) {
+			return map[string]types.LifecycleRule{}, ""
+		}
+		if err != nil {
+			t.Fatalf("GetBucketLifecycleConfiguration() error = %v", err)
+		}
+		rules := map[string]types.LifecycleRule{}
+		for _, r := range out.Rules {
+			rules[aws.ToString(r.ID)] = r
+		}
+		return rules, out.TransitionDefaultMinimumObjectSize
+	}
+	// until runs Ensure until the bucket reads back as want says.
+	until := func(step string, want func(map[string]types.LifecycleRule, types.TransitionDefaultMinimumObjectSize) bool) map[string]types.LifecycleRule {
+		t.Helper()
+		var rules map[string]types.LifecycleRule
+		var minSize types.TransitionDefaultMinimumObjectSize
+		if !waitUntil(4*time.Minute, func() bool {
+			ensure(step)
+			rules, minSize = read()
+			return want(rules, minSize)
+		}) {
+			t.Fatalf("%s: the bucket reads back %d rules %v, minimum size %q", step, len(rules), keys(rules), minSize)
+		}
+		return rules
+	}
+	defaultDays := func(rules map[string]types.LifecycleRule) int32 {
+		if r, ok := rules[defaultLifecycleRuleID]; ok && r.NoncurrentVersionExpiration != nil {
+			return aws.ToInt32(r.NoncurrentVersionExpiration.NoncurrentDays)
+		}
+		return 0
+	}
+
+	until("creating the bucket", func(rules map[string]types.LifecycleRule, _ types.TransitionDefaultMinimumObjectSize) bool {
+		return len(rules) == 1 && defaultDays(rules) == 30
+	})
+
+	// Someone adds their own rules and shortens the operator's.
+	own := teamLifecycleRules()
+	drifted := buildLifecycleRules(defaultLifecycleRules())[0]
+	drifted.NoncurrentVersionExpiration.NoncurrentDays = aws.Int32(1)
+	if _, err := plain.PutBucketLifecycleConfiguration(ctx, &s3sdk.PutBucketLifecycleConfigurationInput{
+		Bucket:                             &bucket,
+		LifecycleConfiguration:             &types.BucketLifecycleConfiguration{Rules: append(own, drifted)},
+		TransitionDefaultMinimumObjectSize: types.TransitionDefaultMinimumObjectSizeVariesByStorageClass,
+	}); err != nil {
+		t.Fatalf("PutBucketLifecycleConfiguration() (their rules) error = %v", err)
+	}
+	var before map[string]types.LifecycleRule
+	if !waitUntil(4*time.Minute, func() bool {
+		rules, _ := read()
+		before = rules
+		return len(rules) == len(own)+1 && defaultDays(rules) == 1
+	}) {
+		t.Fatalf("the bucket never read back the rules just written: %v", keys(before))
+	}
+	delete(before, defaultLifecycleRuleID)
+
+	keptAsTheyWere := func(rules map[string]types.LifecycleRule, minSize types.TransitionDefaultMinimumObjectSize) bool {
+		for id, r := range before {
+			if !reflect.DeepEqual(rules[id], r) {
+				return false
+			}
+		}
+		return minSize == types.TransitionDefaultMinimumObjectSizeVariesByStorageClass
+	}
+	until("correcting its own rule", func(rules map[string]types.LifecycleRule, minSize types.TransitionDefaultMinimumObjectSize) bool {
+		return defaultDays(rules) == 30 && len(rules) == len(own)+1 && keptAsTheyWere(rules, minSize)
+	})
+
+	var idle []string
+	if !waitUntil(time.Minute, func() bool {
+		writes.Take()
+		ensure("with nothing to do")
+		idle = slices.DeleteFunc(writes.Take(), func(op string) bool { return !strings.Contains(op, "Lifecycle") })
+		return len(idle) == 0
+	}) {
+		t.Errorf("a pass with nothing to do still wrote the lifecycle configuration: %v", idle)
+	}
+
+	spec.Resources[0].Backup.Enabled = false
+	until("removing its own rule", func(rules map[string]types.LifecycleRule, minSize types.TransitionDefaultMinimumObjectSize) bool {
+		_, hasDefault := rules[defaultLifecycleRuleID]
+		return !hasDefault && len(rules) == len(own) && keptAsTheyWere(rules, minSize)
+	})
+
+	spec.Resources[0].Overrides = &depsv1alpha1.S3Overrides{LifecycleRules: []depsv1alpha1.S3LifecycleRule{}}
+	until("an empty lifecycleRules", func(rules map[string]types.LifecycleRule, _ types.TransitionDefaultMinimumObjectSize) bool {
+		return len(rules) == 0
+	})
+	if countEvents(*events, "BucketLifecycleRulesReplaced") == 0 {
+		t.Errorf("removing rules the operator didn't add raised no BucketLifecycleRulesReplaced event: %v", *events)
+	}
+}
+
+// teamLifecycleRules are rules in shapes the operator never writes itself.
+func teamLifecycleRules() []types.LifecycleRule {
+	return []types.LifecycleRule{
+		{
+			ID: aws.String("team-audit-logs"), Status: types.ExpirationStatusEnabled,
+			Filter: &types.LifecycleRuleFilter{And: &types.LifecycleRuleAndOperator{
+				Prefix: aws.String("logs/"), Tags: []types.Tag{{Key: aws.String("class"), Value: aws.String("audit")}},
+			}},
+			Transitions: []types.Transition{{Days: aws.Int32(30), StorageClass: types.TransitionStorageClassStandardIa}},
+			Expiration:  &types.LifecycleExpiration{Days: aws.Int32(365)},
+		},
+		{
+			ID: aws.String("team-uploads"), Status: types.ExpirationStatusEnabled,
+			Filter:                         &types.LifecycleRuleFilter{Prefix: aws.String("uploads/")},
+			AbortIncompleteMultipartUpload: &types.AbortIncompleteMultipartUpload{DaysAfterInitiation: aws.Int32(7)},
+		},
+		{
+			ID: aws.String("team-large-versions"), Status: types.ExpirationStatusEnabled,
+			Filter: &types.LifecycleRuleFilter{ObjectSizeGreaterThan: aws.Int64(1024)},
+			NoncurrentVersionTransitions: []types.NoncurrentVersionTransition{
+				{NoncurrentDays: aws.Int32(30), StorageClass: types.TransitionStorageClassStandardIa},
+			},
+			NoncurrentVersionExpiration: &types.NoncurrentVersionExpiration{NoncurrentDays: aws.Int32(400), NewerNoncurrentVersions: aws.Int32(2)},
+		},
+		{
+			ID: aws.String("team-markers"), Status: types.ExpirationStatusEnabled,
+			Filter:     &types.LifecycleRuleFilter{Prefix: aws.String("tmp/")},
+			Expiration: &types.LifecycleExpiration{ExpiredObjectDeleteMarker: aws.Bool(true)},
+		},
+		{
+			ID: aws.String("team-paused"), Status: types.ExpirationStatusDisabled,
+			Filter:     &types.LifecycleRuleFilter{Prefix: aws.String("old/")},
+			Expiration: &types.LifecycleExpiration{Days: aws.Int32(10)},
+		},
+	}
+}
+
+func keys(rules map[string]types.LifecycleRule) []string {
+	ids := make([]string, 0, len(rules))
+	for id := range rules {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	return ids
 }

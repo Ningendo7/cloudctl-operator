@@ -427,6 +427,28 @@ func TestEnsure_RefusesUnownedBucketWithoutAdopt(t *testing.T) {
 	}
 }
 
+func TestEnsure_ABucketReportedMissingThatIsAlreadyOursIsNotAnError(t *testing.T) {
+	client := newFakeS3()
+	bucket := bucketName("default", "checkout-service", "receipts", testAccountID)
+	client.buckets[bucket] = &fakeBucket{tags: cloudctlaws.OwnerTags("default", "checkout-service", "uid-1")}
+	client.headBucketErr = &types.NotFound{}
+	client.createBucketErr = &types.BucketAlreadyOwnedByYou{}
+	recordEvent, events := newEventCollector()
+
+	spec := &depsv1alpha1.S3Spec{Resources: []depsv1alpha1.S3BucketSpec{{Name: "receipts"}}}
+	if _, err := Ensure(context.Background(), client, nil, nil, "default", "checkout-service", "uid-1", testRegion, testAccountID, spec, nil, nil, recordEvent); err != nil {
+		t.Fatalf("Ensure() error = %v", err)
+	}
+	if countEvents(*events, "BucketCreated") != 0 {
+		t.Errorf("reported a bucket that already existed as created: %+v", *events)
+	}
+
+	client.buckets[bucket].tags = map[string]string{"team": "someone-else"}
+	if _, err := Ensure(context.Background(), client, nil, nil, "default", "checkout-service", "uid-1", testRegion, testAccountID, spec, nil, nil, recordEvent); err == nil {
+		t.Error("expected an untagged bucket to still be refused without adopt")
+	}
+}
+
 func TestEnsure_AdoptsUntaggedBucketWhenRequested(t *testing.T) {
 	client := newFakeS3()
 	bucket := bucketName("default", "checkout-service", "receipts", testAccountID)

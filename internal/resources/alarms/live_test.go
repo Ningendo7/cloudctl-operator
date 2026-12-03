@@ -50,6 +50,7 @@ import (
 	cloudctlaws "github.com/Ningendo7/cloudctl-operator/internal/aws"
 	"github.com/Ningendo7/cloudctl-operator/internal/livetest"
 	kmspkg "github.com/Ningendo7/cloudctl-operator/internal/resources/kms"
+	"github.com/Ningendo7/cloudctl-operator/internal/resources/lifecycletest"
 	snspkg "github.com/Ningendo7/cloudctl-operator/internal/resources/sns"
 	"github.com/Ningendo7/cloudctl-operator/internal/status"
 )
@@ -158,7 +159,14 @@ func TestLive_AlarmReachesAnEncryptedTopic(t *testing.T) {
 	// Registered before Ensure, which creates the topic before it can fail.
 	topicARN := cloudctlaws.TopicARN(region, accountID, cloudctlaws.ResourceName(namespace, crName, "sns", "alerts", 256))
 	t.Cleanup(func() {
-		_, _ = snsClient.DeleteTopic(context.Background(), &snssdk.DeleteTopicInput{TopicArn: &topicARN})
+		// SNS keeps a deleted topic's subscriptions.
+		ctx := context.Background()
+		if subs, err := snsClient.ListSubscriptionsByTopic(ctx, &snssdk.ListSubscriptionsByTopicInput{TopicArn: &topicARN}); err == nil {
+			for _, sub := range subs.Subscriptions {
+				_, _ = snsClient.Unsubscribe(ctx, &snssdk.UnsubscribeInput{SubscriptionArn: sub.SubscriptionArn})
+			}
+		}
+		_, _ = snsClient.DeleteTopic(ctx, &snssdk.DeleteTopicInput{TopicArn: &topicARN})
 	})
 	ledger, err := snspkg.Ensure(ctx, snsClient, nil, namespace, crName, "uid-1", region, accountID, snsSpec, []depsv1alpha1.ManagedResource{key}, nil, nil)
 	if err != nil {
@@ -317,5 +325,104 @@ func TestLive_CreatingATaggedAlarmNeedsTagResource(t *testing.T) {
 	}
 	if without == nil && !tagged["without"] {
 		t.Error("PutMetricAlarm without cloudwatch:TagResource succeeds but drops the tags, so the operator would lose its ownership tag on an alarm")
+	}
+}
+
+// TestLive_AStorageAlarmIsClaimedInPlaceAndAnIdlePassWritesNothing covers what
+// an alarm does differently: it is claimed only once it changes. The instance
+// it watches doesn't exist, which CloudWatch allows.
+func TestLive_AStorageAlarmIsClaimedInPlaceAndAnIdlePassWritesNothing(t *testing.T) {
+	cfg, accountID := skipUnlessLiveAWSCredentials(t)
+	plain := cloudwatch.NewFromConfig(cfg)
+	ctx := context.Background()
+	namespace, crName := "live", liveUniqueSuffix(t)
+	name := cloudctlaws.ResourceName(namespace, crName, "rds", cloudctlaws.DerivedKey("primary", rdsFreeStorageSuffix), alarmNameMaxLen)
+	arn := alarmARN(cfg.Region, accountID, name)
+	t.Cleanup(func() {
+		_, _ = plain.DeleteAlarms(context.Background(), &cloudwatch.DeleteAlarmsInput{AlarmNames: []string{name}})
+		cloudctlaws.SetCluster("", "")
+		cloudctlaws.SetDefaultTags(nil)
+	})
+
+	writes := &lifecycletest.WriteRecorder{}
+	client := cloudwatch.NewFromConfig(writes.Config(cfg))
+	ensure := func(storageGiB int32) error {
+		_, err := Ensure(ctx, client, nil, namespace, crName, "uid-1", cfg.Region, accountID, &depsv1alpha1.AppDependenciesSpec{
+			Alarms: &depsv1alpha1.AlarmsSpec{Enabled: true},
+			RDS:    &depsv1alpha1.RDSSpec{Resources: []depsv1alpha1.RDSInstanceSpec{{Name: "primary", AllocatedStorage: storageGiB}}},
+		}, nil)
+		return err
+	}
+	// A change may take a moment to read back.
+	waitFor := func(what string, threshold float64, wantTags map[string]string) {
+		t.Helper()
+		var alarm cwtypes.MetricAlarm
+		tags := map[string]string{}
+		if !livetest.WaitUntil(time.Minute, func() bool {
+			out, err := plain.DescribeAlarms(ctx, &cloudwatch.DescribeAlarmsInput{AlarmNames: []string{name}})
+			if err != nil || len(out.MetricAlarms) != 1 {
+				return false
+			}
+			alarm = out.MetricAlarms[0]
+			tagsOut, err := plain.ListTagsForResource(ctx, &cloudwatch.ListTagsForResourceInput{ResourceARN: &arn})
+			if err != nil {
+				return false
+			}
+			clear(tags)
+			for _, tag := range tagsOut.Tags {
+				tags[aws.ToString(tag.Key)] = aws.ToString(tag.Value)
+			}
+			for key, value := range wantTags {
+				if tags[key] != value {
+					return false
+				}
+			}
+			return aws.ToFloat64(alarm.Threshold) == threshold
+		}) {
+			t.Fatalf("%s: threshold = %v and tags = %v, want %v and %v", what, aws.ToFloat64(alarm.Threshold), tags, threshold, wantTags)
+		}
+		if aws.ToString(alarm.Namespace) != "AWS/RDS" || aws.ToString(alarm.MetricName) != "FreeStorageSpace" ||
+			len(alarm.Dimensions) != 1 || aws.ToString(alarm.Dimensions[0].Value) != cloudctlaws.DBInstanceIdentifier(namespace, crName, "primary") {
+			t.Errorf("%s: alarm watches %s %s %v", what, aws.ToString(alarm.Namespace), aws.ToString(alarm.MetricName), alarm.Dimensions)
+		}
+	}
+	const gib = float64(1 << 30)
+
+	cloudctlaws.SetDefaultTags(map[string]string{"cloudctl-live-test": "created"})
+	if err := ensure(20); err != nil {
+		t.Fatalf("Ensure() error = %v", err)
+	}
+	waitFor("created", 2*gib, map[string]string{"cloudctl-live-test": "created", cloudctlaws.ClusterTagKey: ""})
+
+	cloudctlaws.SetCluster("", "cloudctl-live-blue")
+	cloudctlaws.SetDefaultTags(map[string]string{"cloudctl-live-test": "changed", "cloudctl-live-added": "yes"})
+	if err := ensure(30); err != nil {
+		t.Fatalf("Ensure() with more storage error = %v", err)
+	}
+	waitFor("claimed", 3*gib, map[string]string{
+		"cloudctl-live-test": "created", "cloudctl-live-added": "yes", cloudctlaws.ClusterTagKey: "cloudctl-live-blue",
+	})
+
+	cloudctlaws.SetCluster("", "cloudctl-live-green")
+	if err := ensure(40); err == nil {
+		t.Fatal("expected another cluster's alarm to be refused")
+	}
+	waitFor("refused", 3*gib, map[string]string{cloudctlaws.ClusterTagKey: "cloudctl-live-blue"})
+
+	ctx = cloudctlaws.WithAdoptFromUID(ctx, "cloudctl-live-blue/uid-1")
+	if err := ensure(30); err != nil {
+		t.Fatalf("Ensure() with the handover error = %v", err)
+	}
+	waitFor("handed over", 3*gib, map[string]string{cloudctlaws.ClusterTagKey: "cloudctl-live-green"})
+	if len(writes.Take()) == 0 {
+		t.Fatal("no write was recorded: the recorder isn't on the client Ensure uses")
+	}
+
+	// Still taking over, so the pass reads the alarm's tags as well.
+	if err := ensure(30); err != nil {
+		t.Fatalf("Ensure() with nothing to do error = %v", err)
+	}
+	if got := writes.Take(); len(got) != 0 {
+		t.Errorf("a pass with nothing to do wrote: %v", got)
 	}
 }

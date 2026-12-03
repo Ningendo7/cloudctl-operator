@@ -53,6 +53,7 @@ import (
 	"github.com/Ningendo7/cloudctl-operator/internal/awspolicy"
 	"github.com/Ningendo7/cloudctl-operator/internal/livetest"
 	"github.com/Ningendo7/cloudctl-operator/internal/policycheck"
+	"github.com/Ningendo7/cloudctl-operator/internal/resources/lifecycletest"
 	"github.com/Ningendo7/cloudctl-operator/internal/status"
 )
 
@@ -521,4 +522,33 @@ func withTrustExpired(ledger []depsv1alpha1.ManagedResource) []depsv1alpha1.Mana
 		out[i].LastVerifiedAt = &past
 	}
 	return out
+}
+
+func TestLive_ClusterTagsAndIdlePass(t *testing.T) {
+	cfg := skipUnlessLiveAWSCredentials(t)
+	plain := sns.NewFromConfig(cfg)
+	region, accountID := liveRegionAndAccount(t, cfg)
+	namespace, crName := "live", liveUniqueSuffix(t)
+	topicARN := cloudctlaws.TopicARN(region, accountID, cloudctlaws.ResourceName(namespace, crName, "sns", "events", 256))
+	t.Cleanup(func() { deleteTopicIfExists(t, plain, topicARN) })
+	spec := &depsv1alpha1.SNSSpec{Resources: []depsv1alpha1.SNSTopicSpec{
+		{Name: "events", DeletionPolicy: depsv1alpha1.DeletionPolicyDelete, Force: true},
+	}}
+
+	writes := &lifecycletest.WriteRecorder{}
+	client := sns.NewFromConfig(writes.Config(cfg))
+	lifecycletest.RunReal(t, lifecycletest.RealResource{
+		UID: "uid-1", Writes: writes,
+		Ensure: func(ctx context.Context) error {
+			_, err := Ensure(ctx, client, nil, namespace, crName, "uid-1", region, accountID, spec, nil, nil, nil)
+			return err
+		},
+		Tags: func(ctx context.Context) (map[string]string, error) {
+			out, err := plain.ListTagsForResource(ctx, &sns.ListTagsForResourceInput{ResourceArn: &topicARN})
+			if err != nil {
+				return nil, err
+			}
+			return tagsToMap(out.Tags), nil
+		},
+	})
 }

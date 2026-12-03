@@ -29,14 +29,20 @@ package lifecycletest
 import (
 	"context"
 	"errors"
+	"slices"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/smithy-go/middleware"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	depsv1alpha1 "github.com/Ningendo7/cloudctl-operator/api/v1alpha1"
 	cloudctlaws "github.com/Ningendo7/cloudctl-operator/internal/aws"
 	"github.com/Ningendo7/cloudctl-operator/internal/decisions"
+	"github.com/Ningendo7/cloudctl-operator/internal/reasons"
 	"github.com/Ningendo7/cloudctl-operator/internal/status"
 )
 
@@ -295,8 +301,10 @@ func scenarioRefusesAnotherClustersResourceUntilHandedOver(t *testing.T, newSubj
 
 	inCluster(t, thisCluster)
 	ledger = dueForCheck(ledger, s.ResourceType())
-	if _, err := s.EnsureOne(context.Background(), ledger, "widget", EnsureOpts{DeletionPolicy: depsv1alpha1.DeletionPolicyRetain, Adopt: true}); err == nil {
-		t.Fatal("expected green to refuse blue's resource without the handover annotation")
+	_, err = s.EnsureOne(context.Background(), ledger, "widget", EnsureOpts{DeletionPolicy: depsv1alpha1.DeletionPolicyRetain, Adopt: true})
+	var refused *cloudctlaws.ReconcileError
+	if !errors.As(err, &refused) || refused.Reason != reasons.OwnedByAnotherCluster {
+		t.Fatalf("EnsureOne() without the handover annotation error = %v, want %s", err, reasons.OwnedByAnotherCluster)
 	}
 	if got := s.Tags("widget")[cloudctlaws.ClusterTagKey]; got != "blue" {
 		t.Fatalf("the refusal changed the cluster tag to %q", got)
@@ -800,4 +808,168 @@ func scenarioCancelsPendingDeletionOnReappearance(t *testing.T, newSubject func(
 	if entry.PendingDeletionSince != nil {
 		t.Error("expected PendingDeletionSince cleared on reappearance")
 	}
+}
+
+// WriteRecorder records the AWS operations that aren't reads.
+type WriteRecorder struct {
+	mu  sync.Mutex
+	ops []string
+}
+
+// Config returns a copy of cfg whose clients are recorded.
+func (w *WriteRecorder) Config(cfg aws.Config) aws.Config {
+	recorded := cfg.Copy()
+	recorded.APIOptions = append(slices.Clone(cfg.APIOptions), func(stack *middleware.Stack) error {
+		return stack.Initialize.Add(middleware.InitializeMiddlewareFunc("RecordWrites", func(
+			ctx context.Context, in middleware.InitializeInput, next middleware.InitializeHandler,
+		) (middleware.InitializeOutput, middleware.Metadata, error) {
+			w.record(middleware.GetOperationName(ctx))
+			return next.HandleInitialize(ctx, in)
+		}), middleware.Before)
+	})
+	return recorded
+}
+
+func (w *WriteRecorder) record(op string) {
+	for _, read := range []string{"Get", "List", "Describe", "Head"} {
+		if strings.HasPrefix(op, read) {
+			return
+		}
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.ops = append(w.ops, op)
+}
+
+// Take returns what was recorded since the last Take.
+func (w *WriteRecorder) Take() []string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	ops := w.ops
+	w.ops = nil
+	return ops
+}
+
+// RealResource is one resource on AWS or an emulator, owned by a CR with this
+// UID.
+type RealResource struct {
+	UID string
+	// Ensure runs one pass that checks ownership. Its first call creates the
+	// resource, unless the test already did after SetRealDefaultTags.
+	Ensure func(ctx context.Context) error
+	Tags   func(ctx context.Context) (map[string]string, error)
+	// Writes records every client Ensure uses.
+	Writes *WriteRecorder
+}
+
+const (
+	realTag, realTagValue = "cloudctl-live-test", "created"
+	realAddedTag          = "cloudctl-live-added"
+)
+
+// SetRealDefaultTags sets the default tags RunReal expects on a new resource.
+func SetRealDefaultTags(t *testing.T) {
+	t.Helper()
+	cloudctlaws.SetDefaultTags(map[string]string{realTag: realTagValue})
+	t.Cleanup(func() { cloudctlaws.SetDefaultTags(nil) })
+}
+
+// RunReal checks, on one real resource, that its default tags are written,
+// that it is claimed for a cluster and handed over to another, and that a pass
+// with nothing left to do writes nothing. The rest of t runs as the second
+// cluster. Clusters are named by UID only, so every resource keeps its name.
+func RunReal(t *testing.T, r RealResource) {
+	t.Helper()
+	const blue, green = "cloudctl-live-blue", "cloudctl-live-green"
+	ctx := context.Background()
+	t.Cleanup(func() { cloudctlaws.SetCluster("", "") })
+
+	SetRealDefaultTags(t)
+	if err := r.settled(ctx); err != nil {
+		t.Fatalf("Ensure() error = %v", err)
+	}
+	r.waitForTags(t, "the default tag and no cluster", func(tags map[string]string) bool {
+		_, hasCluster := tags[cloudctlaws.ClusterTagKey]
+		return tags[realTag] == realTagValue && !hasCluster
+	})
+
+	cloudctlaws.SetDefaultTags(map[string]string{realTag: "changed", realAddedTag: "yes"})
+	cloudctlaws.SetCluster("", blue)
+	if err := r.settled(ctx); err != nil {
+		t.Fatalf("Ensure() claiming it for %s error = %v", blue, err)
+	}
+	r.waitForTags(t, "blue, its own value kept and the missing default added", func(tags map[string]string) bool {
+		return tags[cloudctlaws.ClusterTagKey] == blue && tags[realTag] == realTagValue && tags[realAddedTag] == "yes"
+	})
+
+	cloudctlaws.SetCluster("", green)
+	var refused *cloudctlaws.ReconcileError
+	if err := r.settled(ctx); !errors.As(err, &refused) || refused.Reason != reasons.OwnedByAnotherCluster {
+		t.Fatalf("Ensure() from %s error = %v, want %s", green, err, reasons.OwnedByAnotherCluster)
+	}
+	r.waitForTags(t, "still blue after the refusal", func(tags map[string]string) bool {
+		return tags[cloudctlaws.ClusterTagKey] == blue
+	})
+
+	r.Writes.Take()
+	if err := r.settled(cloudctlaws.WithAdoptFromUID(ctx, blue+"/"+r.UID)); err != nil {
+		t.Fatalf("Ensure() with the handover error = %v", err)
+	}
+	if len(r.Writes.Take()) == 0 {
+		t.Fatal("the handover recorded no write: the recorder isn't on the clients Ensure uses")
+	}
+	r.waitForTags(t, "green after the handover", func(tags map[string]string) bool {
+		return tags[cloudctlaws.ClusterTagKey] == green
+	})
+
+	// Earlier changes may take a moment to read back; a comparison that
+	// can never match writes on every pass.
+	var writes []string
+	if !eventually(time.Minute, func() bool {
+		r.Writes.Take()
+		err := r.settled(ctx)
+		writes = r.Writes.Take()
+		if err != nil {
+			t.Fatalf("Ensure() with nothing to do error = %v", err)
+		}
+		return len(writes) == 0
+	}) {
+		t.Errorf("a pass with nothing to do still wrote: %v", writes)
+	}
+}
+
+// settled runs Ensure until it succeeds or fails with an error the operator
+// doesn't retry.
+func (r RealResource) settled(ctx context.Context) error {
+	var err error
+	eventually(5*time.Minute, func() bool {
+		err = r.Ensure(ctx)
+		if err == nil {
+			return true
+		}
+		var reconcileErr *cloudctlaws.ReconcileError
+		return !cloudctlaws.IsRetryable(err) && (!errors.As(err, &reconcileErr) || !reconcileErr.Retryable)
+	})
+	return err
+}
+
+func (r RealResource) waitForTags(t *testing.T, want string, ok func(map[string]string) bool) {
+	t.Helper()
+	var tags map[string]string
+	var err error
+	if !eventually(2*time.Minute, func() bool {
+		tags, err = r.Tags(context.Background())
+		return err == nil && ok(tags)
+	}) {
+		t.Fatalf("tags = %v (error %v), want %s", tags, err, want)
+	}
+}
+
+func eventually(within time.Duration, check func() bool) bool {
+	for deadline := time.Now().Add(within); !check(); time.Sleep(3 * time.Second) {
+		if time.Now().After(deadline) {
+			return false
+		}
+	}
+	return true
 }
