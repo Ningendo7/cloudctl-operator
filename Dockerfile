@@ -1,6 +1,6 @@
 # Build the manager binary. Both base images are pinned by digest so two builds
 # of one commit match; Dependabot proposes the new digest.
-FROM golang:1.27.4@sha256:205c7636d74e0ffbe3d007162df7d74f859f5a8c8322dfb9f907977686c126cf AS builder
+FROM golang:1.27.4@sha256:6c84d962396dfb090cedb41e7ec9e9f979888641bb159a317a2bcb11c4f99bd5 AS builder
 ARG TARGETOS
 ARG TARGETARCH
 # Stamped into the binary; empty gives "dev".
