@@ -37,6 +37,7 @@ package sns
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -45,6 +46,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/sns"
 	"github.com/aws/aws-sdk-go-v2/service/sns/types"
+	"github.com/aws/aws-sdk-go-v2/service/sqs"
+	sqstypes "github.com/aws/aws-sdk-go-v2/service/sqs/types"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -551,4 +554,94 @@ func TestLive_ClusterTagsAndIdlePass(t *testing.T) {
 			return tagsToMap(out.Tags), nil
 		},
 	})
+}
+
+// TestLive_Cleanup_ATopicRecreatedAfterADeleteDeliversToNoOldSubscription
+// covers what SNS does on its own: it keeps a deleted topic's subscriptions,
+// and a topic created later under the same name delivers to them while listing
+// none. Deleting a topic must unsubscribe from it first.
+func TestLive_Cleanup_ATopicRecreatedAfterADeleteDeliversToNoOldSubscription(t *testing.T) {
+	cfg := skipUnlessLiveAWSCredentials(t)
+	client, queues := sns.NewFromConfig(cfg), sqs.NewFromConfig(cfg)
+	region, accountID := liveRegionAndAccount(t, cfg)
+	ctx := context.Background()
+	namespace, crName := "live", liveUniqueSuffix(t)
+	topicName := cloudctlaws.ResourceName(namespace, crName, "sns", "events", 256)
+	topicARN := cloudctlaws.TopicARN(region, accountID, topicName)
+	t.Cleanup(func() { deleteTopicIfExists(t, client, topicARN) })
+	spec := &depsv1alpha1.SNSSpec{Resources: []depsv1alpha1.SNSTopicSpec{
+		{Name: "events", DeletionPolicy: depsv1alpha1.DeletionPolicyDelete, Force: true},
+	}}
+	ledger, err := Ensure(ctx, client, nil, namespace, crName, "uid-1", region, accountID, spec, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("Ensure() error = %v", err)
+	}
+
+	queueName := cloudctlaws.ResourceName(namespace, crName, "sqs", "inbox", 80)
+	queue, err := queues.CreateQueue(ctx, &sqs.CreateQueueInput{QueueName: &queueName})
+	if err != nil {
+		t.Fatalf("CreateQueue() error = %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = queues.DeleteQueue(context.Background(), &sqs.DeleteQueueInput{QueueUrl: queue.QueueUrl})
+	})
+	attrs, err := queues.GetQueueAttributes(ctx, &sqs.GetQueueAttributesInput{QueueUrl: queue.QueueUrl, AttributeNames: []sqstypes.QueueAttributeName{sqstypes.QueueAttributeNameQueueArn}})
+	if err != nil {
+		t.Fatalf("GetQueueAttributes() error = %v", err)
+	}
+	queueARN := attrs.Attributes[string(sqstypes.QueueAttributeNameQueueArn)]
+	policy := fmt.Sprintf(`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"sns.amazonaws.com"},"Action":"sqs:SendMessage","Resource":%q,"Condition":{"ArnEquals":{"aws:SourceArn":%q}}}]}`, queueARN, topicARN)
+	if _, err := queues.SetQueueAttributes(ctx, &sqs.SetQueueAttributesInput{QueueUrl: queue.QueueUrl, Attributes: map[string]string{"Policy": policy}}); err != nil {
+		t.Fatalf("SetQueueAttributes() error = %v", err)
+	}
+	sub, err := client.Subscribe(ctx, &sns.SubscribeInput{
+		TopicArn: &topicARN, Protocol: aws.String("sqs"), Endpoint: &queueARN,
+		Attributes: map[string]string{"RawMessageDelivery": "true"}, ReturnSubscriptionArn: true,
+	})
+	if err != nil {
+		t.Fatalf("Subscribe() error = %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = client.Unsubscribe(context.Background(), &sns.UnsubscribeInput{SubscriptionArn: sub.SubscriptionArn})
+	})
+
+	// received publishes body and reports whether the queue got it.
+	received := func(body string, within time.Duration) bool {
+		if _, err := client.Publish(ctx, &sns.PublishInput{TopicArn: &topicARN, Message: &body}); err != nil {
+			t.Fatalf("Publish() error = %v", err)
+		}
+		for deadline := time.Now().Add(within); time.Now().Before(deadline); {
+			out, err := queues.ReceiveMessage(ctx, &sqs.ReceiveMessageInput{QueueUrl: queue.QueueUrl, WaitTimeSeconds: 10, MaxNumberOfMessages: 10})
+			if err != nil {
+				t.Fatalf("ReceiveMessage() error = %v", err)
+			}
+			for _, m := range out.Messages {
+				if aws.ToString(m.Body) == body {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	if !received("before", time.Minute) {
+		t.Fatal("setup: a message to the topic never reached the queue")
+	}
+
+	if _, _, err := Cleanup(ctx, client, namespace, crName, "uid-1", &depsv1alpha1.SNSSpec{}, ledger, false, false, nil); err != nil {
+		t.Fatalf("Cleanup() error = %v", err)
+	}
+	if !livetest.WaitUntil(time.Minute, func() bool {
+		_, err := client.GetSubscriptionAttributes(ctx, &sns.GetSubscriptionAttributesInput{SubscriptionArn: sub.SubscriptionArn})
+		_, gone := errors.AsType[*types.NotFoundException](err)
+		return gone
+	}) {
+		t.Fatal("the subscription outlived the topic")
+	}
+
+	if _, err := client.CreateTopic(ctx, &sns.CreateTopicInput{Name: &topicName}); err != nil {
+		t.Fatalf("CreateTopic() (same name) error = %v", err)
+	}
+	if received("after", 30*time.Second) {
+		t.Error("a topic created under the same name delivered to the deleted topic's subscription")
+	}
 }

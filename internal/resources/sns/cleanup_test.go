@@ -18,10 +18,12 @@ package sns
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/service/sns/types"
 	"github.com/aws/smithy-go"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -458,6 +460,59 @@ func TestCleanup_ForceDeletesTopicWithActiveSubscriptions(t *testing.T) {
 	if _, stillExists := client.topics[topicArn]; stillExists {
 		t.Error("expected force:true to delete the topic despite active subscriptions")
 	}
+}
+
+// SNS keeps a deleted topic's subscriptions, and a topic created later under
+// the same name delivers to them.
+func TestCleanup_DeletingATopicUnsubscribesEverythingFirst(t *testing.T) {
+	topicArn := cloudctlaws.TopicARN(testRegion, testAccountID, cloudctlaws.ResourceName("default", "checkout-service", "sns", "events", 256))
+	deleteWith := func(t *testing.T, client *fakeSNS, subs ...string) ([]depsv1alpha1.ManagedResource, []recordedEvent, error) {
+		t.Helper()
+		ledger := setupTopic(t, client, "default", "checkout-service", "events", depsv1alpha1.DeletionPolicyDelete, true)
+		client.topics[topicArn].subscriptionARNs = subs
+		recordEvent, events := newEventCollector()
+		ledger, _, err := Cleanup(context.Background(), client, "default", "checkout-service", "uid-1", &depsv1alpha1.SNSSpec{}, ledger, false, false, recordEvent)
+		return ledger, *events, err
+	}
+
+	t.Run("confirmed subscriptions go before the topic", func(t *testing.T) {
+		client := newFakeSNS()
+		_, events, err := deleteWith(t, client, "sub-a", "PendingConfirmation", "sub-b")
+		if err != nil {
+			t.Fatalf("Cleanup() error = %v", err)
+		}
+		if want := []string{"Unsubscribe sub-a", "Unsubscribe sub-b", "DeleteTopic"}; !slices.Equal(client.calls, want) {
+			t.Errorf("calls = %v, want %v", client.calls, want)
+		}
+		if !slices.ContainsFunc(events, func(e recordedEvent) bool {
+			return e.reason == "TopicDeleted" && strings.Contains(e.message, "2 subscription(s)")
+		}) {
+			t.Errorf("expected the TopicDeleted event to count the subscriptions, got %+v", events)
+		}
+	})
+
+	t.Run("one already gone is not an error", func(t *testing.T) {
+		client := newFakeSNS()
+		client.unsubscribeErr = &types.NotFoundException{}
+		if _, _, err := deleteWith(t, client, "sub-a"); err != nil {
+			t.Fatalf("Cleanup() error = %v", err)
+		}
+		if _, exists := client.topics[topicArn]; exists {
+			t.Error("expected the topic deleted")
+		}
+	})
+
+	t.Run("a failed unsubscribe keeps the topic for the next pass", func(t *testing.T) {
+		client := newFakeSNS()
+		client.unsubscribeErr = &fakeAWSError{code: "AuthorizationError"}
+		ledger, _, err := deleteWith(t, client, "sub-a")
+		if err == nil {
+			t.Fatal("expected an error")
+		}
+		if _, exists := client.topics[topicArn]; !exists || !status.HasManagedResource(ledger, resourceType, "events") {
+			t.Error("expected the topic and its ledger entry kept")
+		}
+	})
 }
 
 func TestCleanup_RefusesDeletingUnverifiedOwnership(t *testing.T) {

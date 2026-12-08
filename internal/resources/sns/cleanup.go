@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/sns"
 	"github.com/aws/aws-sdk-go-v2/service/sns/types"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -262,18 +263,61 @@ func (c *topicCleaner) gateOnSubscriptions(ctx context.Context, entry depsv1alph
 	return ledger, results, true, nil
 }
 
-// deleteTopic deletes the topic and drops its ledger entry.
+// deleteTopic unsubscribes everything from the topic, then deletes it and
+// drops its ledger entry. SNS keeps a deleted topic's subscriptions, and a
+// topic created later under the same name delivers to them while listing none.
 func (c *topicCleaner) deleteTopic(ctx context.Context, entry depsv1alpha1.ManagedResource, ledger []depsv1alpha1.ManagedResource) ([]depsv1alpha1.ManagedResource, error) {
+	removed, err := unsubscribeAll(ctx, c.client, entry.ARN)
+	if err != nil {
+		return ledger, wrapAWSError(err, fmt.Sprintf("unsubscribing from topic %q before deleting it", entry.Name))
+	}
 	if _, err := c.client.DeleteTopic(ctx, &sns.DeleteTopicInput{
 		TopicArn: &entry.ARN,
 	}); err != nil {
 		return ledger, wrapAWSError(err, fmt.Sprintf("deleting topic %q", entry.Name))
 	}
 	if c.recordEvent != nil {
-		c.recordEvent("Warning", "TopicDeleted", fmt.Sprintf("Deleted topic %s (%s)", entry.Name, entry.ARN))
+		message := fmt.Sprintf("Deleted topic %s (%s)", entry.Name, entry.ARN)
+		if removed > 0 {
+			message += fmt.Sprintf(" and its %d subscription(s)", removed)
+		}
+		c.recordEvent("Warning", "TopicDeleted", message)
 	}
 	status.RemoveManagedResource(&ledger, resourceType, entry.Name)
 	return ledger, nil
+}
+
+// unsubscribeAll removes every confirmed subscription to a topic. A pending
+// one has no ARN to remove and delivers nothing.
+func unsubscribeAll(ctx context.Context, client snsAPI, topicArn string) (removed int, err error) {
+	var arns []string
+	var nextToken *string
+	for {
+		out, err := client.ListSubscriptionsByTopic(ctx, &sns.ListSubscriptionsByTopicInput{TopicArn: &topicArn, NextToken: nextToken})
+		if _, gone := errors.AsType[*types.NotFoundException](err); gone {
+			return 0, nil
+		}
+		if err != nil {
+			return 0, err
+		}
+		for _, s := range out.Subscriptions {
+			if arn := aws.ToString(s.SubscriptionArn); arn != "" && arn != "PendingConfirmation" {
+				arns = append(arns, arn)
+			}
+		}
+		if out.NextToken == nil {
+			break
+		}
+		nextToken = out.NextToken
+	}
+	for _, arn := range arns {
+		_, err := client.Unsubscribe(ctx, &sns.UnsubscribeInput{SubscriptionArn: &arn})
+		if _, gone := errors.AsType[*types.NotFoundException](err); err != nil && !gone {
+			return removed, err
+		}
+		removed++
+	}
+	return removed, nil
 }
 
 func hasSubscriptions(ctx context.Context, client snsAPI, topicArn string) (bool, error) {
