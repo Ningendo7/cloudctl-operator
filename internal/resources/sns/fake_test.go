@@ -20,6 +20,7 @@ import (
 	"context"
 	"maps"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/sns"
 	"github.com/aws/aws-sdk-go-v2/service/sns/types"
 	"github.com/aws/smithy-go"
@@ -34,6 +35,8 @@ type fakeTopic struct {
 	attributes    map[string]string
 	policy        string
 	subscriptions int
+	// subscriptionARNs, when set, are listed on one page instead.
+	subscriptionARNs []string
 
 	// listSubsCallCount tracks pagination progress for tests exercising
 	// hasSubscriptions' NextToken loop.
@@ -51,6 +54,10 @@ type fakeSNS struct {
 	// also reset the simulated pagination behavior above.
 	listSubscriptionsByTopicCalls int
 	listTagsCalls                 int
+
+	// calls records Unsubscribe and DeleteTopic, in order.
+	calls          []string
+	unsubscribeErr error
 }
 
 // fakeAWSError is a minimal smithy.APIError implementation for injecting
@@ -151,6 +158,7 @@ func (f *fakeSNS) UntagResource(_ context.Context, in *sns.UntagResourceInput, _
 }
 
 func (f *fakeSNS) DeleteTopic(_ context.Context, in *sns.DeleteTopicInput, _ ...func(*sns.Options)) (*sns.DeleteTopicOutput, error) {
+	f.calls = append(f.calls, "DeleteTopic")
 	delete(f.topics, *in.TopicArn)
 	return &sns.DeleteTopicOutput{}, nil
 }
@@ -160,6 +168,13 @@ func (f *fakeSNS) ListSubscriptionsByTopic(_ context.Context, in *sns.ListSubscr
 	topic, ok := f.topics[*in.TopicArn]
 	if !ok {
 		return nil, &types.NotFoundException{}
+	}
+	if len(topic.subscriptionARNs) > 0 {
+		subs := make([]types.Subscription, 0, len(topic.subscriptionARNs))
+		for _, arn := range topic.subscriptionARNs {
+			subs = append(subs, types.Subscription{SubscriptionArn: aws.String(arn), TopicArn: in.TopicArn})
+		}
+		return &sns.ListSubscriptionsByTopicOutput{Subscriptions: subs}, nil
 	}
 	if topic.subscriptions == 0 {
 		return &sns.ListSubscriptionsByTopicOutput{}, nil
@@ -188,6 +203,16 @@ func (f *fakeSNS) Subscribe(context.Context, *sns.SubscribeInput, ...func(*sns.O
 	panic("not used by this package's own tests - see internal/resources/sqs for subscription management tests")
 }
 
-func (f *fakeSNS) Unsubscribe(context.Context, *sns.UnsubscribeInput, ...func(*sns.Options)) (*sns.UnsubscribeOutput, error) {
-	panic("not used by this package's own tests - see internal/resources/sqs for subscription management tests")
+func (f *fakeSNS) Unsubscribe(_ context.Context, in *sns.UnsubscribeInput, _ ...func(*sns.Options)) (*sns.UnsubscribeOutput, error) {
+	arn := aws.ToString(in.SubscriptionArn)
+	f.calls = append(f.calls, "Unsubscribe "+arn)
+	if f.unsubscribeErr != nil {
+		return nil, f.unsubscribeErr
+	}
+	for _, topic := range f.topics {
+		if arn == "sub-1" && topic.subscriptions > 0 {
+			topic.subscriptions--
+		}
+	}
+	return &sns.UnsubscribeOutput{}, nil
 }

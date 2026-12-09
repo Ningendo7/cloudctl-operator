@@ -53,7 +53,7 @@ spec:
 | `name` | Required. Same naming scheme as SQS, with a 256-character AWS limit. |
 | `fifo` | Ordered, deduplicated delivery, deliverable only to FIFO SQS subscriptions. **Immutable once set**. |
 | `deletionPolicy` | Same semantics as SQS. A topic's "non-empty" equivalent is having active subscriptions (confirmed or pending) rather than a message backlog — SNS has no backlog concept of its own. |
-| `force` | Allows deleting a topic that still has subscriptions attached. |
+| `force` | Allows deleting a topic that still has subscriptions attached. Deleting a topic unsubscribes everything from it first: SNS keeps a deleted topic's subscriptions, and a topic created later with the same name would deliver to them. |
 | `adopt` | Same semantics as SQS. |
 | `sharedWith` | Same semantics as SQS (see [IAM](#iam)). |
 | `overrides.contentBasedDeduplication` | Only meaningful with `fifo: true`. Drift-corrected on every reconcile. |
