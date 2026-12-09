@@ -64,7 +64,7 @@ func alarmsSection(r *AppDependenciesReconciler) section {
 				ctx, r.AWSClients.CloudWatch, r.Client,
 				cr.Namespace, cr.Name, string(cr.UID),
 				r.AWSClients.Region, r.AWSClients.AccountID,
-				&cr.Spec, cr.Status.AlarmsMayExist,
+				&cr.Spec, cr.Status.AlarmsMayExist, &r.alarmOwnerChecks,
 			)
 			cr.Status.AlarmsMayExist = &mayExist
 			setSectionCondition(ctx, cr, conditionTypeAlarmsReady, err, eventRecorderFor(r, cr))
@@ -77,7 +77,7 @@ func alarmsSection(r *AppDependenciesReconciler) section {
 			err := alarms.Cleanup(
 				ctx, r.AWSClients.CloudWatch,
 				cr.Namespace, cr.Name, string(cr.UID),
-				r.AWSClients.Region, r.AWSClients.AccountID,
+				r.AWSClients.Region, r.AWSClients.AccountID, &r.alarmOwnerChecks,
 			)
 			return err == nil, nil, err
 		},

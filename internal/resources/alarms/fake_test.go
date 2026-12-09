@@ -23,6 +23,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/cloudwatch"
 	"github.com/aws/aws-sdk-go-v2/service/cloudwatch/types"
+
+	cloudctlaws "github.com/Ningendo7/cloudctl-operator/internal/aws"
 )
 
 // fakeAlarm mirrors just enough of a real CloudWatch alarm to drive the
@@ -39,6 +41,17 @@ type fakeCloudWatch struct {
 	putCalls      int
 	listTagsCalls int
 	describeCalls int
+
+	// checks stands in for the reconciler's, which outlives a pass.
+	checks OwnerChecks
+}
+
+// checksOf gives a fake client's owner checks, and none for a real client.
+func checksOf(cwClient cloudctlaws.CloudWatchClient) *OwnerChecks {
+	if f, ok := cwClient.(*fakeCloudWatch); ok {
+		return &f.checks
+	}
+	return nil
 }
 
 func newFakeCloudWatch() *fakeCloudWatch {

@@ -20,7 +20,9 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/cloudwatch"
@@ -32,6 +34,7 @@ import (
 	depsv1alpha1 "github.com/Ningendo7/cloudctl-operator/api/v1alpha1"
 	cloudctlaws "github.com/Ningendo7/cloudctl-operator/internal/aws"
 	"github.com/Ningendo7/cloudctl-operator/internal/reasons"
+	"github.com/Ningendo7/cloudctl-operator/internal/status"
 )
 
 const (
@@ -49,7 +52,8 @@ func newScheme(t *testing.T) *runtime.Scheme {
 }
 
 // ensureAlarms runs Ensure as a first pass would, without a recorded answer
-// on whether alarms may exist.
+// on whether alarms may exist. A fake client carries the owner checks a
+// reconciler would keep from one pass to the next.
 func ensureAlarms(
 	ctx context.Context,
 	cwClient cloudctlaws.CloudWatchClient,
@@ -60,7 +64,7 @@ func ensureAlarms(
 	snsSpec *depsv1alpha1.SNSSpec,
 	dynamodbSpec *depsv1alpha1.DynamoDBSpec,
 ) error {
-	_, err := Ensure(ctx, cwClient, k8sClient, namespace, crName, crUID, region, accountID, &depsv1alpha1.AppDependenciesSpec{Alarms: alarmsSpec, SQS: sqsSpec, SNS: snsSpec, DynamoDB: dynamodbSpec}, nil)
+	_, err := Ensure(ctx, cwClient, k8sClient, namespace, crName, crUID, region, accountID, &depsv1alpha1.AppDependenciesSpec{Alarms: alarmsSpec, SQS: sqsSpec, SNS: snsSpec, DynamoDB: dynamodbSpec}, nil, checksOf(cwClient))
 	return err
 }
 
@@ -71,7 +75,7 @@ func TestEnsure_ListsAlarmsOnlyWhileSomeMayExist(t *testing.T) {
 	var mayExist *bool
 	pass := func(alarmsSpec *depsv1alpha1.AlarmsSpec) {
 		t.Helper()
-		got, err := Ensure(context.Background(), cw, nil, "default", "checkout-service", "uid-1", testRegion, testAccountID, &depsv1alpha1.AppDependenciesSpec{Alarms: alarmsSpec, SQS: sqsSpec}, mayExist)
+		got, err := Ensure(context.Background(), cw, nil, "default", "checkout-service", "uid-1", testRegion, testAccountID, &depsv1alpha1.AppDependenciesSpec{Alarms: alarmsSpec, SQS: sqsSpec}, mayExist, nil)
 		if err != nil {
 			t.Fatalf("Ensure() error = %v", err)
 		}
@@ -119,7 +123,7 @@ func TestEnsure_AFailedPassAssumesAlarmsMayExist(t *testing.T) {
 		a.input.Threshold = aws.Float64(12345)
 	}
 	known := false
-	got, err := Ensure(context.Background(), cw, nil, "default", "checkout-service", "uid-1", testRegion, testAccountID, &depsv1alpha1.AppDependenciesSpec{Alarms: enabled, SQS: sqsSpec}, &known)
+	got, err := Ensure(context.Background(), cw, nil, "default", "checkout-service", "uid-1", testRegion, testAccountID, &depsv1alpha1.AppDependenciesSpec{Alarms: enabled, SQS: sqsSpec}, &known, nil)
 	if err == nil {
 		t.Fatal("expected the untagged alarm to be refused")
 	}
@@ -275,7 +279,7 @@ func TestEnsure_CreatesRDSFreeStorageAlarm(t *testing.T) {
 		Alarms: &depsv1alpha1.AlarmsSpec{Enabled: true},
 		RDS:    &depsv1alpha1.RDSSpec{Resources: []depsv1alpha1.RDSInstanceSpec{{Name: "orders-db", AllocatedStorage: 50}}},
 	}
-	if _, err := Ensure(context.Background(), client, nil, "default", "checkout-service", "uid-1", testRegion, testAccountID, spec, nil); err != nil {
+	if _, err := Ensure(context.Background(), client, nil, "default", "checkout-service", "uid-1", testRegion, testAccountID, spec, nil, nil); err != nil {
 		t.Fatalf("Ensure() error = %v", err)
 	}
 
@@ -459,7 +463,7 @@ func TestCleanup_RemovesEveryOwnedAlarmForThisCR(t *testing.T) {
 		t.Fatal("expected at least one alarm before Cleanup")
 	}
 
-	if err := Cleanup(context.Background(), client, "default", "checkout-service", "uid-1", testRegion, testAccountID); err != nil {
+	if err := Cleanup(context.Background(), client, "default", "checkout-service", "uid-1", testRegion, testAccountID, &client.checks); err != nil {
 		t.Fatalf("Cleanup() error = %v", err)
 	}
 	if len(client.alarms) != 0 {
@@ -642,4 +646,115 @@ func TestAlarmARNs_NoneWhenAlarmsAreNotEnabled(t *testing.T) {
 			t.Errorf("%s: AlarmARNs() = %v, want none", name, got)
 		}
 	}
+}
+
+// expireOwnerChecks makes every alarm's tags due to be read again.
+func expireOwnerChecks(checks *OwnerChecks) {
+	checks.checked.Range(func(key, _ any) bool {
+		checks.checked.Store(key, time.Now().Add(-2*status.TrustWindow))
+		return true
+	})
+}
+
+// An alarm left by an earlier CR of the same name matches what this CR would
+// write, so only its tags tell. They are read, and it is refused with the
+// annotation that hands it over, on every pass until that is set.
+func TestEnsure_AnUnchangedAlarmOfAnEarlierCRIsRefused(t *testing.T) {
+	client := newFakeCloudWatch()
+	spec := &depsv1alpha1.SQSSpec{Resources: []depsv1alpha1.SQSQueueSpec{{Name: "orders"}}}
+	enabled := &depsv1alpha1.AlarmsSpec{Enabled: true}
+	earlier := &depsv1alpha1.AppDependenciesSpec{Alarms: enabled, SQS: spec}
+	if _, err := Ensure(context.Background(), client, nil, "default", "checkout-service", "old-uid", testRegion, testAccountID, earlier, nil, &OwnerChecks{}); err != nil {
+		t.Fatalf("Ensure() (earlier CR) error = %v", err)
+	}
+	puts := client.putCalls
+
+	for pass := range 2 {
+		err := ensureAlarms(context.Background(), client, nil, "default", "checkout-service", "new-uid", testRegion, testAccountID, enabled, spec, nil, nil)
+		var reconcileErr *cloudctlaws.ReconcileError
+		if !errors.As(err, &reconcileErr) || reconcileErr.Reason != reasons.PreviousIncarnation {
+			t.Fatalf("pass %d: expected a %s refusal, got %v", pass, reasons.PreviousIncarnation, err)
+		}
+		if !strings.Contains(err.Error(), cloudctlaws.AdoptFromUIDAnnotation+"=old-uid") {
+			t.Errorf("pass %d: the refusal should name the annotation that hands it over: %v", pass, err)
+		}
+	}
+	if client.putCalls != puts {
+		t.Errorf("a refused alarm was written %d times", client.putCalls-puts)
+	}
+	for name, alarm := range client.alarms {
+		if alarm.tags[cloudctlaws.OwnerUIDTagKey] != "old-uid" {
+			t.Errorf("refused alarm %s was retagged: %v", name, alarm.tags)
+		}
+	}
+}
+
+// An alarm already found to be this CR's has its tags read again once the
+// trust window has passed, and not before.
+func TestEnsure_AnUnchangedAlarmIsCheckedOncePerTrustWindow(t *testing.T) {
+	client := newFakeCloudWatch()
+	spec := &depsv1alpha1.SQSSpec{Resources: []depsv1alpha1.SQSQueueSpec{{Name: "orders", DLQ: true}}}
+	enabled := &depsv1alpha1.AlarmsSpec{Enabled: true}
+	run := func() {
+		t.Helper()
+		if err := ensureAlarms(context.Background(), client, nil, "default", "checkout-service", "uid-1", testRegion, testAccountID, enabled, spec, nil, nil); err != nil {
+			t.Fatalf("Ensure() error = %v", err)
+		}
+	}
+	run()
+	run()
+	tagReads, puts := client.listTagsCalls, client.putCalls
+
+	expireOwnerChecks(&client.checks)
+	run()
+	if got := client.listTagsCalls - tagReads; got != len(client.alarms) {
+		t.Errorf("expected one tag read per alarm after the trust window, got %d for %d alarms", got, len(client.alarms))
+	}
+	tagReads = client.listTagsCalls
+	run()
+	if client.listTagsCalls != tagReads || client.putCalls != puts {
+		t.Errorf("a pass inside the trust window read tags %d times and wrote %d times", client.listTagsCalls-tagReads, client.putCalls-puts)
+	}
+}
+
+// The check also claims an unchanged alarm for this cluster, in place.
+func TestEnsure_AnUnchangedAlarmIsClaimedForThisClusterAtItsCheck(t *testing.T) {
+	t.Cleanup(func() { cloudctlaws.SetCluster("", "") })
+	client := newFakeCloudWatch()
+	spec := &depsv1alpha1.SQSSpec{Resources: []depsv1alpha1.SQSQueueSpec{{Name: "orders"}}}
+	enabled := &depsv1alpha1.AlarmsSpec{Enabled: true}
+	if err := ensureAlarms(context.Background(), client, nil, "default", "checkout-service", "uid-1", testRegion, testAccountID, enabled, spec, nil, nil); err != nil {
+		t.Fatalf("Ensure() (create) error = %v", err)
+	}
+	puts := client.putCalls
+
+	cloudctlaws.SetCluster("", "kube-system-uid")
+	expireOwnerChecks(&client.checks)
+	if err := ensureAlarms(context.Background(), client, nil, "default", "checkout-service", "uid-1", testRegion, testAccountID, enabled, spec, nil, nil); err != nil {
+		t.Fatalf("Ensure() (claim) error = %v", err)
+	}
+	if client.putCalls != puts {
+		t.Errorf("claiming rewrote the alarm %d times instead of retagging it", client.putCalls-puts)
+	}
+	for name, alarm := range client.alarms {
+		if alarm.tags[cloudctlaws.ClusterTagKey] != "kube-system-uid" {
+			t.Errorf("alarm %s was not claimed: %v", name, alarm.tags)
+		}
+	}
+}
+
+// Deleted alarms are forgotten, so the checks hold only alarms that exist.
+func TestCleanup_ForgetsTheAlarmsItDeletes(t *testing.T) {
+	client := newFakeCloudWatch()
+	spec := &depsv1alpha1.SQSSpec{Resources: []depsv1alpha1.SQSQueueSpec{{Name: "orders", DLQ: true}}}
+	if err := ensureAlarms(context.Background(), client, nil, "default", "checkout-service", "uid-1", testRegion, testAccountID, &depsv1alpha1.AlarmsSpec{Enabled: true}, spec, nil, nil); err != nil {
+		t.Fatalf("Ensure() error = %v", err)
+	}
+	if err := Cleanup(context.Background(), client, "default", "checkout-service", "uid-1", testRegion, testAccountID, &client.checks); err != nil {
+		t.Fatalf("Cleanup() error = %v", err)
+	}
+	client.checks.checked.Range(func(key, _ any) bool {
+		t.Errorf("still remembered after deletion: %v", key)
+		return true
+	})
 }

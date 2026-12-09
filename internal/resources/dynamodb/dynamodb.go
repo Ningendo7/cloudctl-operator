@@ -264,16 +264,9 @@ func ensureTable(
 		return ledger, nil
 	}
 
-	tags, tErr := listAllTags(ctx, awsClient, tableArn)
-	if tErr != nil {
-		return ledger, wrapAWSError(tErr, "reading table tags")
-	}
-	currentTags := tagsToMap(tags)
-
-	if !cloudctlaws.IsClaimedBy(currentTags, namespace, crName, crUID) {
-		if err := adoptTable(ctx, awsClient, namespace, crName, crUID, tableName, opts, table, currentTags, recordEvent); err != nil {
-			return ledger, err
-		}
+	pending := existingBeforeCheckFound && existingBeforeCheck.PendingDeletionSince != nil
+	if err := verifyTable(ctx, awsClient, namespace, crName, crUID, tableName, opts, table, pending, recordEvent); err != nil {
+		return ledger, err
 	}
 
 	if err := reconcileTableAttributes(ctx, awsClient, tableName, table, opts, recordEvent); err != nil {
@@ -285,6 +278,46 @@ func ensureTable(
 	}
 
 	return recordVerified(ledger, resourceName, tableArn, opts.deletionPolicy, opts.force), nil
+}
+
+// verifyTable checks a declared table's owner tags, adopting it when the rules
+// allow, and removes a pending-deletion deny the ledger doesn't account for:
+// one left by a pass whose status write was lost, or by a previous owner.
+// Undetected, it fails the workload's writes while the CR reports Ready.
+// pending is true while the cleanup's own pending deletion is still recorded;
+// cancelling that lifts the deny.
+func verifyTable(
+	ctx context.Context,
+	awsClient dynamodbAPI,
+	namespace, crName, crUID, tableName string,
+	opts tableOptions,
+	table *types.TableDescription,
+	pending bool,
+	recordEvent status.EventRecorder,
+) error {
+	tableArn := *table.TableArn
+	tags, err := listAllTags(ctx, awsClient, tableArn)
+	if err != nil {
+		return wrapAWSError(err, "reading table tags")
+	}
+	currentTags := tagsToMap(tags)
+	if !cloudctlaws.IsClaimedBy(currentTags, namespace, crName, crUID) {
+		if err := adoptTable(ctx, awsClient, namespace, crName, crUID, tableName, opts, table, currentTags, recordEvent); err != nil {
+			return err
+		}
+	}
+	if pending {
+		return nil
+	}
+	lifted, err := liftPendingDeletionDeny(ctx, awsClient, tableArn)
+	if err != nil {
+		return err
+	}
+	if lifted && recordEvent != nil {
+		recordEvent("Normal", "PendingDeletionDenyLifted", fmt.Sprintf(
+			"Removed the deletion block (policy statement %s) from DynamoDB table %s, which is declared", pendingDeletionDenySid, tableArn))
+	}
+	return nil
 }
 
 // adoptTable brings an existing table not tagged as this CR's under
@@ -519,20 +552,24 @@ func reconcileTableAttributes(ctx context.Context, awsClient dynamodbAPI, tableN
 
 func recordVerified(ledger []depsv1alpha1.ManagedResource, ledgerName, arn string, deletionPolicy depsv1alpha1.DeletionPolicy, force bool) []depsv1alpha1.ManagedResource {
 	now := metav1.Now()
-	createdAt := now
-	if existing, existingFound := status.FindManagedResource(ledger, resourceType, ledgerName); existingFound {
-		createdAt = existing.CreatedAt
-	}
-	status.UpsertManagedResource(&ledger, depsv1alpha1.ManagedResource{
+	entry := depsv1alpha1.ManagedResource{
 		Type:           resourceType,
 		Name:           ledgerName,
 		ARN:            arn,
 		State:          depsv1alpha1.ManagedResourceStateVerified,
 		DeletionPolicy: deletionPolicy,
 		Force:          force,
-		CreatedAt:      createdAt,
+		CreatedAt:      now,
 		LastVerifiedAt: &now,
-	})
+	}
+	if existing, existingFound := status.FindManagedResource(ledger, resourceType, ledgerName); existingFound {
+		entry.CreatedAt = existing.CreatedAt
+		// A table declared again is still pending until the cleanup in the
+		// same pass cancels that and lifts its deny.
+		entry.PendingDeletionSince = existing.PendingDeletionSince
+		entry.LastEmptyCheckAt = existing.LastEmptyCheckAt
+	}
+	status.UpsertManagedResource(&ledger, entry)
 	return ledger
 }
 

@@ -97,25 +97,33 @@ func addPendingDeletionDeny(ctx context.Context, client dynamodbAPI, tableARN st
 // added, leaving every other statement alone, and the policy itself if nothing
 // else is left. A table that is already gone has nothing to remove.
 func removePendingDeletionDeny(ctx context.Context, client dynamodbAPI, tableARN string) error {
+	_, err := liftPendingDeletionDeny(ctx, client, tableARN)
+	return err
+}
+
+// liftPendingDeletionDeny is removePendingDeletionDeny, reporting whether
+// there was a statement to remove.
+func liftPendingDeletionDeny(ctx context.Context, client dynamodbAPI, tableARN string) (lifted bool, err error) {
 	policy, err := readTablePolicy(ctx, client, tableARN)
 	if err != nil {
 		if _, ok := errors.AsType[*types.ResourceNotFoundException](err); ok {
-			return nil
+			return false, nil
 		}
-		return err
+		return false, err
 	}
 	statements, changed := awspolicy.Remove(policy.statements, pendingDeletionDenySid)
 	if !changed {
-		return nil
+		return false, nil
 	}
 	policy.statements = statements
 	if len(statements) == 0 {
 		_, err := client.DeleteResourcePolicy(ctx, &dynamodb.DeleteResourcePolicyInput{
 			ResourceArn: &tableARN, ExpectedRevisionId: &policy.revisionID,
 		})
-		return policyWriteError(err, "removing the table's resource policy")
+		return err == nil, policyWriteError(err, "removing the table's resource policy")
 	}
-	return writeTablePolicy(ctx, client, tableARN, policy)
+	err = writeTablePolicy(ctx, client, tableARN, policy)
+	return err == nil, err
 }
 
 func readTablePolicy(ctx context.Context, client dynamodbAPI, tableARN string) (tablePolicy, error) {

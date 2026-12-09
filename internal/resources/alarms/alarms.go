@@ -43,6 +43,8 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"sync"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/cloudwatch"
@@ -53,6 +55,7 @@ import (
 	cloudctlaws "github.com/Ningendo7/cloudctl-operator/internal/aws"
 	"github.com/Ningendo7/cloudctl-operator/internal/reasons"
 	"github.com/Ningendo7/cloudctl-operator/internal/resources/iam"
+	"github.com/Ningendo7/cloudctl-operator/internal/status"
 )
 
 const resourceType = "sns" // ConsumeRef resolution for snsTopicRef always targets an SNS topic.
@@ -110,6 +113,40 @@ type ownership struct {
 	region, accountID        string
 }
 
+// OwnerChecks remembers when each alarm was last found tagged as its CR's, so
+// an unchanged alarm's tags are read once per trust window instead of on
+// every pass. It is kept in memory: after a restart every alarm is read once.
+// The zero value is ready to use, and a nil one reads every time.
+type OwnerChecks struct {
+	checked sync.Map // ownerCheckKey -> time.Time
+}
+
+// ownerCheckKey includes the UID, so a CR recreated under the same name
+// checks its alarms again.
+func ownerCheckKey(own ownership, alarmName string) string {
+	return own.crUID + " " + alarmARN(own.region, own.accountID, alarmName)
+}
+
+func (c *OwnerChecks) recent(key string) bool {
+	if c == nil {
+		return false
+	}
+	at, ok := c.checked.Load(key)
+	return ok && time.Since(at.(time.Time)) <= status.TrustWindow
+}
+
+func (c *OwnerChecks) record(key string) {
+	if c != nil {
+		c.checked.Store(key, time.Now())
+	}
+}
+
+func (c *OwnerChecks) forget(key string) {
+	if c != nil {
+		c.checked.Delete(key)
+	}
+}
+
 // Ensure reconciles this CR's alarms against AWS: computes the desired set
 // from spec (empty if alarms are disabled), resolves the shared
 // notification topic if one is declared, and diffs against what currently
@@ -126,6 +163,7 @@ func Ensure(
 	namespace, crName, crUID, region, accountID string,
 	spec *depsv1alpha1.AppDependenciesSpec,
 	mayExist *bool,
+	checks *OwnerChecks,
 ) (bool, error) {
 	alarmsSpec := spec.Alarms
 	own := ownership{
@@ -164,7 +202,7 @@ func Ensure(
 	if len(desired) == 0 && mayExist != nil && !*mayExist {
 		return false, nil
 	}
-	if err := reconcileAlarms(ctx, cwClient, own, desired, alarmActions); err != nil {
+	if err := reconcileAlarms(ctx, cwClient, own, desired, alarmActions, checks); err != nil {
 		// A failed pass may have created some alarms, or failed to delete
 		// some: assume they exist.
 		return true, err
@@ -181,9 +219,9 @@ func mayExistAfterFailure(mayExist *bool) bool {
 // finalize. Unlike every other resource type's Cleanup, there's no
 // PendingDeletion wait: an alarm holds no data, so there's nothing gained
 // by delaying its removal.
-func Cleanup(ctx context.Context, cwClient cloudctlaws.CloudWatchClient, namespace, crName, crUID, region, accountID string) error {
+func Cleanup(ctx context.Context, cwClient cloudctlaws.CloudWatchClient, namespace, crName, crUID, region, accountID string, checks *OwnerChecks) error {
 	own := ownership{namespace: namespace, crName: crName, crUID: crUID, region: region, accountID: accountID}
-	return reconcileAlarms(ctx, cwClient, own, nil, nil)
+	return reconcileAlarms(ctx, cwClient, own, nil, nil, checks)
 }
 
 // AlarmARNs returns the ARNs of the alarms a CR's spec asks for, none when
@@ -365,6 +403,7 @@ func reconcileAlarms(
 	own ownership,
 	desired []alarmDef,
 	alarmActions []string,
+	checks *OwnerChecks,
 ) error {
 	// A plain literal, not run through ResourceName's hashing — this is
 	// only a narrowing filter for DescribeAlarms; isAlarmOwnedByUs below is
@@ -386,12 +425,12 @@ func reconcileAlarms(
 		desiredByName[d.name] = struct{}{}
 
 		current, exists := existingByName[d.name]
-		if err := reconcileAlarm(ctx, cwClient, own, d, current, exists, alarmActions); err != nil && firstErr == nil {
+		if err := reconcileAlarm(ctx, cwClient, own, d, current, exists, alarmActions, checks); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
 
-	if err := deleteUndeclaredAlarms(ctx, cwClient, own, existingByName, desiredByName); err != nil && firstErr == nil {
+	if err := deleteUndeclaredAlarms(ctx, cwClient, own, existingByName, desiredByName, checks); err != nil && firstErr == nil {
 		firstErr = err
 	}
 	return firstErr
@@ -407,12 +446,13 @@ func reconcileAlarm(
 	current types.MetricAlarm,
 	exists bool,
 	alarmActions []string,
+	checks *OwnerChecks,
 ) error {
 	matches := exists && alarmMatches(current, d, alarmActions)
-	// An unchanged alarm is not read, except while taking over: its tags
-	// may still carry the previous owner. Alarms hold no data, so one is
-	// not claimed for this cluster until it changes.
-	if matches && !cloudctlaws.TakingOver(ctx) {
+	key := ownerCheckKey(own, d.name)
+	// An unchanged alarm's tags are read once per trust window, as every
+	// other type's are, and always while taking over.
+	if matches && !cloudctlaws.TakingOver(ctx) && checks.recent(key) {
 		return nil
 	}
 	if exists {
@@ -421,7 +461,8 @@ func reconcileAlarm(
 			return err
 		}
 		if !owner.ours && !owner.transferable {
-			return &cloudctlaws.ReconcileError{Err: fmt.Errorf("alarm %q already exists but isn't tagged as owned by this CR — refusing to overwrite it", d.name), Reason: reasons.NameTaken}
+			checks.forget(key)
+			return alarmRefusal(d.name, owner)
 		}
 		// Taking an alarm over, or claiming it for this cluster, retags it
 		// in place, so its state and history stay.
@@ -430,12 +471,29 @@ func reconcileAlarm(
 				return err
 			}
 		}
+		checks.record(key)
 		if matches {
 			return nil
 		}
 	}
 
-	return putAlarm(ctx, cwClient, own, d, !exists, alarmActions)
+	if err := putAlarm(ctx, cwClient, own, d, !exists, alarmActions); err != nil {
+		return err
+	}
+	checks.record(key)
+	return nil
+}
+
+// alarmRefusal says why an alarm that isn't this CR's is left alone. One with
+// this CR's name and another owner gets the annotation that hands it over.
+func alarmRefusal(name string, owner alarmOwner) error {
+	if owner.previous != "" {
+		return cloudctlaws.PreviousIncarnationError("alarm", name, owner.previous)
+	}
+	return &cloudctlaws.ReconcileError{
+		Err:    fmt.Errorf("alarm %q already exists but isn't tagged as owned by this CR — refusing to overwrite it", name),
+		Reason: reasons.NameTaken,
+	}
 }
 
 // deleteUndeclaredAlarms removes the alarms this CR owns that are no longer
@@ -446,6 +504,7 @@ func deleteUndeclaredAlarms(
 	own ownership,
 	existingByName map[string]types.MetricAlarm,
 	desiredByName map[string]struct{},
+	checks *OwnerChecks,
 ) error {
 	var firstErr error
 	var toDelete []string
@@ -462,6 +521,7 @@ func deleteUndeclaredAlarms(
 		}
 		if owned {
 			toDelete = append(toDelete, name)
+			checks.forget(ownerCheckKey(own, name))
 		}
 	}
 	if len(toDelete) > 0 {
@@ -555,6 +615,9 @@ type alarmOwner struct {
 	// transferable: tagged with this CR's name and exactly the previous
 	// owner the CR was told to take over from.
 	transferable bool
+	// previous: the earlier owner, as PreviousOwner gives it, when the alarm
+	// carries this CR's name and another UID or cluster.
+	previous string
 }
 
 func alarmOwnership(ctx context.Context, cwClient cloudctlaws.CloudWatchClient, own ownership, alarmName string) (alarmOwner, error) {
@@ -573,7 +636,10 @@ func alarmOwnership(ctx context.Context, cwClient cloudctlaws.CloudWatchClient, 
 		return alarmOwner{ours: true, needsClaim: cloudctlaws.NeedsClaim(tags), tags: tags}, nil
 	}
 	from, stale := cloudctlaws.PreviousOwner(tags, own.namespace, own.crName, own.crUID)
-	return alarmOwner{transferable: stale && cloudctlaws.MayTransferFrom(ctx, from), tags: tags}, nil
+	if !stale {
+		return alarmOwner{tags: tags}, nil
+	}
+	return alarmOwner{transferable: cloudctlaws.MayTransferFrom(ctx, from), previous: from, tags: tags}, nil
 }
 
 func isAlarmOwnedByUs(ctx context.Context, cwClient cloudctlaws.CloudWatchClient, own ownership, alarmName string) (bool, error) {
