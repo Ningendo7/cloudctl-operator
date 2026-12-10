@@ -23,13 +23,16 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 	"unicode"
 
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"github.com/aws/smithy-go"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	depsv1alpha1 "github.com/Ningendo7/cloudctl-operator/api/v1alpha1"
 	cloudctlaws "github.com/Ningendo7/cloudctl-operator/internal/aws"
+	"github.com/Ningendo7/cloudctl-operator/internal/status"
 )
 
 func onlyTable(t *testing.T, client *fakeDynamoDB) *fakeTable {
@@ -193,6 +196,19 @@ func TestRemovePendingDeletionDeny_ATableThatIsGoneHasNothingToRemove(t *testing
 	}
 }
 
+func TestRemovePendingDeletionDeny_AnEndpointWithoutResourcePoliciesHasNothingToRemove(t *testing.T) {
+	client := newFakeDynamoDB()
+	setupTable(t, client, "default", "checkout-service", "sessions", depsv1alpha1.DeletionPolicyDelete, false)
+	client.getPolicyErr = &fakeAWSError{code: "UnknownOperationException", fault: smithy.FaultClient}
+
+	if err := removePendingDeletionDeny(context.Background(), client, onlyTable(t, client).arn); err != nil {
+		t.Errorf("removePendingDeletionDeny() error = %v, want none where no policy can exist", err)
+	}
+	if err := addPendingDeletionDeny(context.Background(), client, onlyTable(t, client).arn); err == nil {
+		t.Error("addPendingDeletionDeny() must still fail where it can't add the deny")
+	}
+}
+
 func TestCleanup_ATableDeclaredAgainGetsItsWritesBack(t *testing.T) {
 	client := newFakeDynamoDB()
 	ledger := setupTable(t, client, "default", "checkout-service", "sessions", depsv1alpha1.DeletionPolicyDelete, false)
@@ -351,5 +367,146 @@ func TestPendingDeletionDenySid_HasOnlyLettersAndDigits(t *testing.T) {
 		if !unicode.IsLetter(r) && !unicode.IsDigit(r) {
 			t.Fatalf("statement ID %q has %q, which DynamoDB does not accept", pendingDeletionDenySid, r)
 		}
+	}
+}
+
+// expireTrust makes the next Ensure recheck every table in the ledger.
+func expireTrust(ledger []depsv1alpha1.ManagedResource) {
+	stale := metav1.NewTime(time.Now().Add(-2 * status.TrustWindow))
+	for i := range ledger {
+		ledger[i].LastVerifiedAt = &stale
+	}
+}
+
+func countReason(events []recordedEvent, reason string) int {
+	n := 0
+	for _, e := range events {
+		if e.reason == reason {
+			n++
+		}
+	}
+	return n
+}
+
+// A deny written by a pass whose status write was lost leaves the ledger
+// with no pending deletion. The table is declared, so its writes must come
+// back at the next recheck, and before it nothing extra is read.
+func TestEnsure_ADenyTheLedgerDoesNotRecordIsLiftedAtTheNextRecheck(t *testing.T) {
+	fake := newFakeDynamoDB()
+	calls := awsCalls{}
+	client := countingDynamoDBAPI{client: fake, calls: calls}
+	spec := &depsv1alpha1.DynamoDBSpec{Resources: []depsv1alpha1.DynamoDBTableSpec{{Name: "sessions", PartitionKey: "id", DeletionPolicy: depsv1alpha1.DeletionPolicyDelete}}}
+	ensure := func(ledger []depsv1alpha1.ManagedResource, recordEvent func(string, string, string)) []depsv1alpha1.ManagedResource {
+		t.Helper()
+		clear(calls)
+		out, err := Ensure(context.Background(), client, nil, nil, "default", "checkout-service", "uid-1", spec, ledger, nil, recordEvent)
+		if err != nil {
+			t.Fatalf("Ensure() error = %v", err)
+		}
+		return out
+	}
+	ledger := ensure(ensure(nil, nil), nil)
+	table := onlyTable(t, fake)
+	if err := addPendingDeletionDeny(context.Background(), fake, table.arn); err != nil {
+		t.Fatalf("setup: %v", err)
+	}
+
+	ledger = ensure(ledger, nil)
+	if calls["GetResourcePolicy"] != 0 {
+		t.Errorf("a pass inside the trust window read the table's policy %d times", calls["GetResourcePolicy"])
+	}
+
+	expireTrust(ledger)
+	recordEvent, events := newEventCollector()
+	ledger = ensure(ledger, recordEvent)
+	if table.policy != "" {
+		t.Errorf("a declared table must accept writes again, policy: %s", table.policy)
+	}
+	if got := countReason(*events, "PendingDeletionDenyLifted"); got != 1 {
+		t.Errorf("expected one PendingDeletionDenyLifted event, got %+v", *events)
+	}
+
+	// With nothing left to lift, a recheck reads the policy once and writes nothing.
+	expireTrust(ledger)
+	ensure(ledger, nil)
+	if calls["GetResourcePolicy"] != 1 || len(calls.writes()) != 0 {
+		t.Errorf("a recheck with no deny made %v", calls)
+	}
+}
+
+// A table declared again after waiting longer than the trust window is
+// rechecked before the cleanup runs. The recheck must keep the pending
+// deletion, so the cleanup in the same pass cancels it and lifts the deny.
+func TestEnsure_ATableDeclaredAgainAfterTheTrustWindowGetsItsWritesBackInTheSamePass(t *testing.T) {
+	client := newFakeDynamoDB()
+	ledger := setupTable(t, client, "default", "checkout-service", "sessions", depsv1alpha1.DeletionPolicyDelete, false)
+	table := onlyTable(t, client)
+	ledger = cleanupAll(t, client, &depsv1alpha1.DynamoDBSpec{}, ledger, nil)
+
+	expireTrust(ledger)
+	recordEvent, events := newEventCollector()
+	backInSpec := &depsv1alpha1.DynamoDBSpec{Resources: []depsv1alpha1.DynamoDBTableSpec{{Name: "sessions", PartitionKey: "id", DeletionPolicy: depsv1alpha1.DeletionPolicyDelete}}}
+	ledger, err := Ensure(context.Background(), client, nil, nil, "default", "checkout-service", "uid-1", backInSpec, ledger, nil, recordEvent)
+	if err != nil {
+		t.Fatalf("Ensure() error = %v", err)
+	}
+	if table.policy == "" || len(*events) != 0 {
+		t.Fatalf("Ensure lifted a recorded pending deletion's deny itself: policy %q, events %+v", table.policy, *events)
+	}
+
+	cleanupAll(t, client, backInSpec, ledger, recordEvent)
+	if table.policy != "" || countReason(*events, "TableDeletionCancelled") != 1 || countReason(*events, "PendingDeletionDenyLifted") != 0 {
+		t.Errorf("expected the cleanup to lift the deny with one cancellation event, policy %q, events %+v", table.policy, *events)
+	}
+}
+
+// A table handed over while its previous owner had it waiting to be deleted
+// carries that owner's deny, which this CR's ledger has never seen.
+func TestEnsure_ATableTakenOverLosesItsPreviousOwnersDeny(t *testing.T) {
+	client := newFakeDynamoDB()
+	spec := &depsv1alpha1.DynamoDBSpec{Resources: []depsv1alpha1.DynamoDBTableSpec{{Name: "sessions", PartitionKey: "id"}}}
+	if _, err := Ensure(context.Background(), client, nil, nil, "default", "checkout-service", "old-uid", spec, nil, nil, nil); err != nil {
+		t.Fatalf("setup Ensure() error = %v", err)
+	}
+	table := onlyTable(t, client)
+	if err := addPendingDeletionDeny(context.Background(), client, table.arn); err != nil {
+		t.Fatalf("setup: %v", err)
+	}
+
+	ctx := cloudctlaws.WithAdoptFromUID(context.Background(), "old-uid")
+	recordEvent, events := newEventCollector()
+	if _, err := Ensure(ctx, client, nil, nil, "default", "checkout-service", "uid-2", spec, nil, nil, recordEvent); err != nil {
+		t.Fatalf("Ensure() (takeover) error = %v", err)
+	}
+	if table.policy != "" || countReason(*events, "PendingDeletionDenyLifted") != 1 {
+		t.Errorf("expected the takeover to lift the deny, policy %q, events %+v", table.policy, *events)
+	}
+}
+
+// A table let go must not keep a deny the ledger doesn't record, and the deny
+// goes while the table is still tagged as this CR's, so a failure is retried.
+func TestCleanup_ATableLetGoLosesADenyTheLedgerDoesNotRecord(t *testing.T) {
+	client := newFakeDynamoDB()
+	ledger := setupTable(t, client, "default", "checkout-service", "sessions", depsv1alpha1.DeletionPolicyRetain, false)
+	table := onlyTable(t, client)
+	if err := addPendingDeletionDeny(context.Background(), client, table.arn); err != nil {
+		t.Fatalf("setup: %v", err)
+	}
+
+	client.getPolicyErr = errors.New("AccessDenied")
+	if _, _, err := Cleanup(context.Background(), client, "default", "checkout-service", "uid-1", &depsv1alpha1.DynamoDBSpec{}, ledger, false, false, nil); err == nil {
+		t.Fatal("expected the failed policy read to fail the pass")
+	}
+	if !cloudctlaws.IsOwnedBy(table.tags, "default", "checkout-service", "uid-1") {
+		t.Fatalf("the table was let go with its deny still in place: tags %v", table.tags)
+	}
+
+	client.getPolicyErr = nil
+	cleanupAll(t, client, &depsv1alpha1.DynamoDBSpec{}, ledger, nil)
+	if table.policy != "" {
+		t.Errorf("a retained table must accept writes, policy: %s", table.policy)
+	}
+	if cloudctlaws.IsOwnedBy(table.tags, "default", "checkout-service", "uid-1") {
+		t.Errorf("the table was not let go: tags %v", table.tags)
 	}
 }

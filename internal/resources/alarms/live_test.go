@@ -128,7 +128,7 @@ func TestLive_Ensure_CreatesRealAlarmWithTagsAndCleansUp(t *testing.T) {
 		t.Errorf("real alarm tags don't satisfy IsOwnedBy: %+v", tags)
 	}
 
-	if err := Cleanup(ctx, client, namespace, crName, "uid-1", region, accountID); err != nil {
+	if err := Cleanup(ctx, client, namespace, crName, "uid-1", region, accountID, nil); err != nil {
 		t.Fatalf("Cleanup() error = %v", err)
 	}
 	existing, err := listAlarmsByPrefix(ctx, client, namespace+"-"+crName+"-")
@@ -211,11 +211,11 @@ func TestLive_AlarmReachesAnEncryptedTopic(t *testing.T) {
 	// alarm only.
 	livetest.GrantServices(t, cfg, key, kmspkg.ServiceGrants{AlarmARNs: []string{alarmARN(region, accountID, desired[0].name)}})
 	t.Cleanup(func() {
-		if err := Cleanup(context.Background(), cwClient, namespace, crName, "uid-1", region, accountID); err != nil {
+		if err := Cleanup(context.Background(), cwClient, namespace, crName, "uid-1", region, accountID, nil); err != nil {
 			t.Logf("alarm cleanup warning: %v", err)
 		}
 	})
-	if err := reconcileAlarms(ctx, cwClient, own, desired[:1], []string{topic.ARN}); err != nil {
+	if err := reconcileAlarms(ctx, cwClient, own, desired[:1], []string{topic.ARN}, nil); err != nil {
 		t.Fatalf("reconcileAlarms() error = %v", err)
 	}
 	if _, err := cwClient.SetAlarmState(ctx, &cloudwatch.SetAlarmStateInput{
@@ -247,7 +247,7 @@ func TestLive_Ensure_TakesOverAnAlarmFromAPreviousUID(t *testing.T) {
 	namespace, crName := "live", liveUniqueSuffix(t)
 	region := "us-east-1"
 	t.Cleanup(func() {
-		if err := Cleanup(context.Background(), client, namespace, crName, "uid-2", region, accountID); err != nil {
+		if err := Cleanup(context.Background(), client, namespace, crName, "uid-2", region, accountID, nil); err != nil {
 			t.Logf("alarm cleanup warning: %v", err)
 		}
 	})
@@ -350,7 +350,7 @@ func TestLive_AStorageAlarmIsClaimedInPlaceAndAnIdlePassWritesNothing(t *testing
 		_, err := Ensure(ctx, client, nil, namespace, crName, "uid-1", cfg.Region, accountID, &depsv1alpha1.AppDependenciesSpec{
 			Alarms: &depsv1alpha1.AlarmsSpec{Enabled: true},
 			RDS:    &depsv1alpha1.RDSSpec{Resources: []depsv1alpha1.RDSInstanceSpec{{Name: "primary", AllocatedStorage: storageGiB}}},
-		}, nil)
+		}, nil, nil)
 		return err
 	}
 	// A change may take a moment to read back.

@@ -38,6 +38,7 @@ import (
 	cloudctlaws "github.com/Ningendo7/cloudctl-operator/internal/aws"
 	"github.com/Ningendo7/cloudctl-operator/internal/controller/predicates"
 	"github.com/Ningendo7/cloudctl-operator/internal/controller/watches"
+	"github.com/Ningendo7/cloudctl-operator/internal/resources/alarms"
 	"github.com/Ningendo7/cloudctl-operator/internal/resources/serviceaccount"
 	"github.com/Ningendo7/cloudctl-operator/internal/status"
 )
@@ -85,6 +86,9 @@ type AppDependenciesReconciler struct {
 	// verifiedIDs remembers which AWS-chosen IDs in ledgers this process has
 	// seen carry their CR's owner tags; see verifyChosenIDs.
 	verifiedIDs sync.Map
+	// alarmOwnerChecks remembers which alarms were found to be their CR's,
+	// and when.
+	alarmOwnerChecks alarms.OwnerChecks
 }
 
 const defaultMaxConcurrentReconciles = 5

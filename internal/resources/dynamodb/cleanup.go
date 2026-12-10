@@ -391,6 +391,14 @@ func relinquishIfStillTagged(ctx context.Context, client dynamodbAPI, namespace,
 	if !cloudctlaws.IsOwnedBy(currentTags, namespace, crName, crUID) {
 		return false, false, nil // already relinquished, or never verified as ours
 	}
+	// A deny the ledger doesn't account for goes before the owner tags do,
+	// so that a failed removal is tried again on the next pass. A recorded
+	// pending deletion's deny is removed by retain.
+	if entry.PendingDeletionSince == nil {
+		if err := removePendingDeletionDeny(ctx, client, entry.ARN); err != nil {
+			return false, false, err
+		}
+	}
 
 	if released := cloudctlaws.ReleaseTags(ctx, namespace, crName, time.Now()); released != nil {
 		if _, tagErr := client.TagResource(ctx, &dynamodb.TagResourceInput{ResourceArn: &entry.ARN, Tags: mapToTags(released)}); tagErr != nil {
