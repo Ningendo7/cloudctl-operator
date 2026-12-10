@@ -109,6 +109,12 @@ func liftPendingDeletionDeny(ctx context.Context, client dynamodbAPI, tableARN s
 		if _, ok := errors.AsType[*types.ResourceNotFoundException](err); ok {
 			return false, nil
 		}
+		// An emulator without resource policies, such as LocalStack, can't
+		// hold a deny either.
+		var apiErr smithy.APIError
+		if errors.As(err, &apiErr) && apiErr.ErrorCode() == "UnknownOperationException" {
+			return false, nil
+		}
 		return false, err
 	}
 	statements, changed := awspolicy.Remove(policy.statements, pendingDeletionDenySid)

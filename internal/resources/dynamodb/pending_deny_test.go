@@ -196,6 +196,19 @@ func TestRemovePendingDeletionDeny_ATableThatIsGoneHasNothingToRemove(t *testing
 	}
 }
 
+func TestRemovePendingDeletionDeny_AnEndpointWithoutResourcePoliciesHasNothingToRemove(t *testing.T) {
+	client := newFakeDynamoDB()
+	setupTable(t, client, "default", "checkout-service", "sessions", depsv1alpha1.DeletionPolicyDelete, false)
+	client.getPolicyErr = &fakeAWSError{code: "UnknownOperationException", fault: smithy.FaultClient}
+
+	if err := removePendingDeletionDeny(context.Background(), client, onlyTable(t, client).arn); err != nil {
+		t.Errorf("removePendingDeletionDeny() error = %v, want none where no policy can exist", err)
+	}
+	if err := addPendingDeletionDeny(context.Background(), client, onlyTable(t, client).arn); err == nil {
+		t.Error("addPendingDeletionDeny() must still fail where it can't add the deny")
+	}
+}
+
 func TestCleanup_ATableDeclaredAgainGetsItsWritesBack(t *testing.T) {
 	client := newFakeDynamoDB()
 	ledger := setupTable(t, client, "default", "checkout-service", "sessions", depsv1alpha1.DeletionPolicyDelete, false)
