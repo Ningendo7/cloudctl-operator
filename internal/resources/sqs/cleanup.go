@@ -508,6 +508,11 @@ func relinquishIfStillTagged(ctx context.Context, sqsClient sqsAPI, namespace, c
 		return false, false, nil // already relinquished, or never verified as ours - don't touch it
 	}
 
+	// The deny goes before the owner tags do: once they are gone, this queue
+	// is never looked at again, so a failed removal must leave it tagged.
+	if err := removePendingDeletionDeny(ctx, sqsClient, *urlOut.QueueUrl); err != nil {
+		return false, false, err
+	}
 	if released := cloudctlaws.ReleaseTags(ctx, namespace, crName, time.Now()); released != nil {
 		if _, tagErr := sqsClient.TagQueue(ctx, &sqs.TagQueueInput{QueueUrl: urlOut.QueueUrl, Tags: released}); tagErr != nil {
 			cloudctlaws.ReleaseTagFailed(recordEvent, "queue", entry.Name, tagErr)
@@ -518,10 +523,6 @@ func relinquishIfStillTagged(ctx context.Context, sqsClient sqsAPI, namespace, c
 		TagKeys:  cloudctlaws.OwnerTagKeys(),
 	}); uErr != nil {
 		return false, false, wrapAWSError(uErr, fmt.Sprintf("relinquishing ownership tag on retained queue %q", entry.Name))
-	}
-
-	if err := removePendingDeletionDeny(ctx, sqsClient, *urlOut.QueueUrl); err != nil {
-		return false, false, err
 	}
 	return true, false, nil
 }

@@ -93,8 +93,9 @@ var topicActions = []string{
 // deleted, so a deny left from when it was (the ledger can lose that fact)
 // would silently refuse every publish. Other statements, AWS's default one
 // among them, are kept, and nothing is written when the policy already says
-// this.
-func reconcileDeclaredPolicy(ctx context.Context, client snsAPI, topicArn string, recordEvent status.EventRecorder) error {
+// this. pending is true while the ledger still records the topic's pending
+// deletion: the cleanup in the same pass cancels it and lifts its deny.
+func reconcileDeclaredPolicy(ctx context.Context, client snsAPI, topicArn string, pending bool, recordEvent status.EventRecorder) error {
 	doc, err := readPolicy(ctx, client, topicArn)
 	if err != nil {
 		return wrapAWSError(err, "reading the topic's policy")
@@ -103,7 +104,10 @@ func reconcileDeclaredPolicy(ctx context.Context, client snsAPI, topicArn string
 	if err != nil {
 		return err
 	}
-	statements, lifted := awspolicy.Remove(statements, pendingDeletionDenySid)
+	lifted := false
+	if !pending {
+		statements, lifted = awspolicy.Remove(statements, pendingDeletionDenySid)
+	}
 	if !changed && !lifted {
 		return nil
 	}

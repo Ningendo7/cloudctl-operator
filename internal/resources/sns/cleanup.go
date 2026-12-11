@@ -381,6 +381,11 @@ func relinquishIfStillTagged(ctx context.Context, client snsAPI, namespace, crNa
 		return false, false, nil // already relinquished, or never verified as ours
 	}
 
+	// The deny goes before the owner tags do: once they are gone, this topic
+	// is never looked at again, so a failed removal must leave it tagged.
+	if err := removePendingDeletionDeny(ctx, client, entry.ARN); err != nil {
+		return false, false, err
+	}
 	if released := cloudctlaws.ReleaseTags(ctx, namespace, crName, time.Now()); released != nil {
 		if _, tagErr := client.TagResource(ctx, &sns.TagResourceInput{ResourceArn: &entry.ARN, Tags: mapToTags(released)}); tagErr != nil {
 			cloudctlaws.ReleaseTagFailed(recordEvent, "topic", entry.Name, tagErr)
@@ -391,10 +396,6 @@ func relinquishIfStillTagged(ctx context.Context, client snsAPI, namespace, crNa
 		TagKeys:     cloudctlaws.OwnerTagKeys(),
 	}); uErr != nil {
 		return false, false, wrapAWSError(uErr, fmt.Sprintf("relinquishing ownership tag on retained topic %q", entry.Name))
-	}
-
-	if err := removePendingDeletionDeny(ctx, client, entry.ARN); err != nil {
-		return false, false, err
 	}
 	return true, false, nil
 }

@@ -794,7 +794,7 @@ func TestLive_Ensure_TheTransportStatementIsAcceptedEnforcedAndNotRewritten(t *t
 		t.Errorf("a bucket with no Block Public Access configuration could not be checked: %v", *events)
 	}
 
-	if done, err := syncDeclaredPolicy(ctx, client, bucket, false); err != nil || !done.transport {
+	if done, err := syncDeclaredPolicy(ctx, client, bucket, false, false); err != nil || !done.transport {
 		t.Fatalf("removing the statement: done = %+v, error = %v", done, err)
 	}
 	var lastErr error

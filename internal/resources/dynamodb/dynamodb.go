@@ -562,13 +562,7 @@ func recordVerified(ledger []depsv1alpha1.ManagedResource, ledgerName, arn strin
 		CreatedAt:      now,
 		LastVerifiedAt: &now,
 	}
-	if existing, existingFound := status.FindManagedResource(ledger, resourceType, ledgerName); existingFound {
-		entry.CreatedAt = existing.CreatedAt
-		// A table declared again is still pending until the cleanup in the
-		// same pass cancels that and lifts its deny.
-		entry.PendingDeletionSince = existing.PendingDeletionSince
-		entry.LastEmptyCheckAt = existing.LastEmptyCheckAt
-	}
+	status.KeepRecorded(ledger, &entry)
 	status.UpsertManagedResource(&ledger, entry)
 	return ledger
 }

@@ -247,3 +247,25 @@ func TestVerifiedSince(t *testing.T) {
 		})
 	}
 }
+
+func TestKeepRecorded_ARebuiltEntryKeepsItsCreationAndPendingDeletion(t *testing.T) {
+	created := metav1.NewTime(time.Now().Add(-48 * time.Hour))
+	since := metav1.NewTime(time.Now().Add(-time.Hour))
+	checked := metav1.NewTime(time.Now().Add(-time.Minute))
+	ledger := []depsv1alpha1.ManagedResource{{
+		Type: "sqs", Name: "orders", CreatedAt: created, PendingDeletionSince: &since, LastEmptyCheckAt: &checked,
+	}}
+
+	rebuilt := depsv1alpha1.ManagedResource{Type: "sqs", Name: "orders", CreatedAt: metav1.Now()}
+	KeepRecorded(ledger, &rebuilt)
+	if !rebuilt.CreatedAt.Equal(&created) || rebuilt.PendingDeletionSince != &since || rebuilt.LastEmptyCheckAt != &checked {
+		t.Errorf("rebuilt entry lost what was recorded: %+v", rebuilt)
+	}
+
+	fresh := depsv1alpha1.ManagedResource{Type: "sqs", Name: "payments", CreatedAt: metav1.Now()}
+	want := fresh.CreatedAt
+	KeepRecorded(ledger, &fresh)
+	if !fresh.CreatedAt.Equal(&want) || fresh.PendingDeletionSince != nil {
+		t.Errorf("an entry with nothing recorded should be left as built: %+v", fresh)
+	}
+}
