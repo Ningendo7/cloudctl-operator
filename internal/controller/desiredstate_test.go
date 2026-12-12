@@ -1212,3 +1212,46 @@ func TestSetSectionCondition_ALimiterRefusalAfterASpecChangeLeavesReadyFalse(t *
 		t.Errorf("Ready = %+v, want False for generation 2", ready)
 	}
 }
+
+func TestStatusPatch_WithoutABaselineSendsTheWholeStatus(t *testing.T) {
+	cr := queueCR()
+	cr.Status.ManagedResources = []depsv1alpha1.ManagedResource{{Type: "sqs", Name: "orders"}}
+
+	data, err := statusPatch(nil, cr).Data(cr)
+	if err != nil {
+		t.Fatalf("statusPatch(nil, cr) error = %v", err)
+	}
+	if !strings.Contains(string(data), "orders") {
+		t.Errorf("a patch with no baseline should carry the whole status, got %s", data)
+	}
+}
+
+// The events API rejects a note over 1 KiB and the recorder only logs the
+// rejection, so the longest messages must be shortened before they are sent.
+func TestEventRecorder_ShortensANoteTheAPIWouldReject(t *testing.T) {
+	recorder := events.NewFakeRecorder(1)
+	r := &AppDependenciesReconciler{Recorder: recorder}
+	cr := &depsv1alpha1.AppDependencies{Namespace: "shop", Name: "checkout"}
+
+	eventRecorderFor(r, cr)("Warning", "Error", "SQSReady: "+strings.Repeat("a policy statement ", 200))
+
+	got := <-recorder.Events
+	if len(got) > 1024 {
+		t.Errorf("the recorded event is %d bytes, the API accepts at most 1024 for the note alone", len(got))
+	}
+	if !strings.HasSuffix(got, "… see the condition") {
+		t.Errorf("a shortened event should point at the condition, got ...%q", got[len(got)-30:])
+	}
+}
+
+func TestEventRecorder_LeavesAShortNoteAlone(t *testing.T) {
+	recorder := events.NewFakeRecorder(1)
+	r := &AppDependenciesReconciler{Recorder: recorder}
+	cr := &depsv1alpha1.AppDependencies{Namespace: "shop", Name: "checkout"}
+
+	eventRecorderFor(r, cr)("Warning", "Error", "SQSReady: queue is fine")
+
+	if got, want := <-recorder.Events, "Warning Error SQSReady: queue is fine"; got != want {
+		t.Errorf("event = %q, want %q", got, want)
+	}
+}

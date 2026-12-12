@@ -468,6 +468,19 @@ func TestPolicyDocumentEquivalent_AnIdenticalDocumentIsEquivalent(t *testing.T) 
 	}
 }
 
+func TestPolicyDocumentEquivalent_AOneItemListIsItsItem(t *testing.T) {
+	stored := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"sqs:SendMessage","Resource":"arn:aws:sqs:us-east-1:123:a"}]}`
+	desired := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["sqs:SendMessage"],"Resource":["arn:aws:sqs:us-east-1:123:a"]}]}`
+	if !policyDocumentEquivalent(url.QueryEscape(stored), desired) {
+		t.Error("a one-item list should match the bare item")
+	}
+
+	grown := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["sqs:SendMessage","sqs:DeleteMessage"],"Resource":["arn:aws:sqs:us-east-1:123:a"]}]}`
+	if policyDocumentEquivalent(url.QueryEscape(stored), grown) {
+		t.Error("an action added to the list is a real difference")
+	}
+}
+
 func TestPolicyDocumentEquivalent_DetectsRealDifference(t *testing.T) {
 	desired := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Federated":"arn:aws:iam::123456789012:oidc-provider/x"},"Action":"sts:AssumeRoleWithWebIdentity"}]}`
 	different := `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":{"Federated":"arn:aws:iam::123456789012:oidc-provider/x"},"Action":"sts:AssumeRoleWithWebIdentity"}]}`

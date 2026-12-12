@@ -24,7 +24,6 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
-	"reflect"
 	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/service/iam"
@@ -34,6 +33,7 @@ import (
 
 	depsv1alpha1 "github.com/Ningendo7/cloudctl-operator/api/v1alpha1"
 	cloudctlaws "github.com/Ningendo7/cloudctl-operator/internal/aws"
+	"github.com/Ningendo7/cloudctl-operator/internal/awspolicy"
 	"github.com/Ningendo7/cloudctl-operator/internal/status"
 )
 
@@ -385,14 +385,7 @@ func policyDocumentEquivalent(currentEncoded, desired string) bool {
 		return true
 	}
 
-	var currentDoc, desiredDoc any
-	if err := json.Unmarshal([]byte(current), &currentDoc); err != nil {
-		return false
-	}
-	if err := json.Unmarshal([]byte(desired), &desiredDoc); err != nil {
-		return false
-	}
-	return reflect.DeepEqual(currentDoc, desiredDoc)
+	return awspolicy.Equivalent(json.RawMessage(current), json.RawMessage(desired))
 }
 
 // buildTrustPolicy constructs the IRSA trust policy: this cluster's OIDC

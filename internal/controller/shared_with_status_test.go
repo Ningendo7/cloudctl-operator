@@ -18,7 +18,13 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"testing"
+
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+
+	"github.com/Ningendo7/cloudctl-operator/internal/reasons"
 
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -126,5 +132,23 @@ func TestCheckSharedWithReferences_DoesNotAffectAggregateReady(t *testing.T) {
 	}
 	if ready.Status != metav1.ConditionTrue {
 		t.Errorf("expected a stale sharedWith reference to leave the aggregate Ready condition True, got %v (%s: %s)", ready.Status, ready.Reason, ready.Message)
+	}
+}
+
+func TestCheckSharedWithReferences_AFailedReadIsUnknownNotValid(t *testing.T) {
+	producer := platformProducer(true)
+	producer.Generation = 1
+	c := fake.NewClientBuilder().WithScheme(newSharedWithScheme(t)).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
+				return errors.New("etcd request timed out")
+			},
+		}).Build()
+
+	checkSharedWithReferences(context.Background(), c, producer)
+
+	cond := apimeta.FindStatusCondition(producer.Status.Conditions, conditionTypeSharedWithReferences)
+	if cond == nil || cond.Status != metav1.ConditionUnknown || cond.Reason != reasons.ReferencesUnknown {
+		t.Fatalf("SharedWithReferencesValid = %+v, want Unknown with reason %s", cond, reasons.ReferencesUnknown)
 	}
 }

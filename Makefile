@@ -67,8 +67,7 @@ test: manifests generate fmt vet setup-envtest ## Run tests.
 test-race: manifests generate fmt vet setup-envtest ## Run tests with the race detector - CI only, forces a from-scratch instrumented rebuild of the whole dependency tree (heavy; don't run this locally on a resource-constrained machine).
 	KUBEBUILDER_ASSETS="$(shell "$(ENVTEST)" use $(ENVTEST_K8S_VERSION) --bin-dir "$(LOCALBIN)" -p path)" go test -race $$(go list ./... | grep -v /e2e) -coverprofile cover.out
 
-# TODO(user): To use a different vendor for e2e tests, modify the setup under 'tests/e2e'.
-# The default setup assumes Kind is pre-installed and builds/loads the Manager Docker image locally.
+# e2e runs on Kind, which must be installed; it builds the manager image and loads it into the cluster.
 # kubectl kuberc is disabled by default for test isolation; enable with:
 # - KUBECTL_KUBERC=true
 # CertManager is installed by default; skip with:

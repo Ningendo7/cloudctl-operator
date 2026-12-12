@@ -37,6 +37,20 @@ import (
 	"github.com/Ningendo7/cloudctl-operator/internal/status"
 )
 
+// ensureSecurityGroup is ensureInstanceSecurityGroup with no group recorded,
+// as on an instance's first pass.
+func ensureSecurityGroup(
+	ctx context.Context,
+	rdsClient rdsAPI,
+	ec2Client cloudctlaws.EC2Client,
+	k8sClient client.Client,
+	namespace, crName, crUID, resourceName, dbSubnetGroupName, engine, region, accountID string,
+	adopt bool,
+	sharedWith []depsv1alpha1.SharedWithEntry,
+) (string, error) {
+	return ensureInstanceSecurityGroup(ctx, rdsClient, ec2Client, k8sClient, namespace, crName, crUID, resourceName, dbSubnetGroupName, engine, region, accountID, adopt, sharedWith, "")
+}
+
 const (
 	testRegion    = "us-east-1"
 	testAccountID = "123456789012"
@@ -68,19 +82,19 @@ func TestEnsureSecurityGroup_IsCreatedInANamespaceStartingWithSG(t *testing.T) {
 	ec2Client := newFakeEC2()
 	k8sClient := fake.NewClientBuilder().WithScheme(newScheme(t)).Build()
 
-	arn, err := EnsureSecurityGroup(context.Background(), rdsClient, ec2Client, k8sClient,
+	arn, err := ensureSecurityGroup(context.Background(), rdsClient, ec2Client, k8sClient,
 		"sg-team", "checkout-service", "uid-1", "orders-db", "prod-private-data-tier", "postgres", testRegion, testAccountID, false, nil)
 	if err != nil {
-		t.Fatalf("EnsureSecurityGroup() error = %v", err)
+		t.Fatalf("ensureSecurityGroup() error = %v", err)
 	}
 	if _, ok := ec2Client.groups[SecurityGroupIDFromARN(arn)]; !ok {
 		t.Fatal("expected a security group to have been created")
 	}
 
-	again, err := EnsureSecurityGroup(context.Background(), rdsClient, ec2Client, k8sClient,
+	again, err := ensureSecurityGroup(context.Background(), rdsClient, ec2Client, k8sClient,
 		"sg-team", "checkout-service", "uid-1", "orders-db", "prod-private-data-tier", "postgres", testRegion, testAccountID, false, nil)
 	if err != nil {
-		t.Fatalf("second EnsureSecurityGroup() error = %v", err)
+		t.Fatalf("second ensureSecurityGroup() error = %v", err)
 	}
 	if again != arn || len(ec2Client.groups) != 1 {
 		t.Errorf("the second pass must find the same group, got %q and %d groups", again, len(ec2Client.groups))
@@ -92,10 +106,10 @@ func TestEnsureSecurityGroup_CreatesNewGroupInResolvedVPC(t *testing.T) {
 	ec2Client := newFakeEC2()
 	k8sClient := fake.NewClientBuilder().WithScheme(newScheme(t)).Build()
 
-	arn, err := EnsureSecurityGroup(context.Background(), rdsClient, ec2Client, k8sClient,
+	arn, err := ensureSecurityGroup(context.Background(), rdsClient, ec2Client, k8sClient,
 		"default", "checkout-service", "uid-1", "orders-db", "prod-private-data-tier", "postgres", testRegion, testAccountID, false, nil)
 	if err != nil {
-		t.Fatalf("EnsureSecurityGroup() error = %v", err)
+		t.Fatalf("ensureSecurityGroup() error = %v", err)
 	}
 
 	groupID := SecurityGroupIDFromARN(arn)
@@ -120,16 +134,16 @@ func TestEnsureSecurityGroup_IsIdempotent_ReusesExistingGroup(t *testing.T) {
 	ec2Client := newFakeEC2()
 	k8sClient := fake.NewClientBuilder().WithScheme(newScheme(t)).Build()
 
-	firstARN, err := EnsureSecurityGroup(context.Background(), rdsClient, ec2Client, k8sClient,
+	firstARN, err := ensureSecurityGroup(context.Background(), rdsClient, ec2Client, k8sClient,
 		"default", "checkout-service", "uid-1", "orders-db", "prod-private-data-tier", "postgres", testRegion, testAccountID, false, nil)
 	if err != nil {
-		t.Fatalf("first EnsureSecurityGroup() error = %v", err)
+		t.Fatalf("first ensureSecurityGroup() error = %v", err)
 	}
 
-	secondARN, err := EnsureSecurityGroup(context.Background(), rdsClient, ec2Client, k8sClient,
+	secondARN, err := ensureSecurityGroup(context.Background(), rdsClient, ec2Client, k8sClient,
 		"default", "checkout-service", "uid-1", "orders-db", "prod-private-data-tier", "postgres", testRegion, testAccountID, false, nil)
 	if err != nil {
-		t.Fatalf("second EnsureSecurityGroup() error = %v", err)
+		t.Fatalf("second ensureSecurityGroup() error = %v", err)
 	}
 
 	if firstARN != secondARN {
@@ -147,10 +161,10 @@ func TestEnsureSecurityGroup_GrantsIngressForAuthorizedConsumer(t *testing.T) {
 	k8sClient := fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(consumer).Build()
 	sharedWith := []depsv1alpha1.SharedWithEntry{{Namespace: "fulfillment", Name: "fulfillment-service"}}
 
-	arn, err := EnsureSecurityGroup(context.Background(), rdsClient, ec2Client, k8sClient,
+	arn, err := ensureSecurityGroup(context.Background(), rdsClient, ec2Client, k8sClient,
 		"default", "checkout-service", "uid-1", "orders-db", "prod-private-data-tier", "postgres", testRegion, testAccountID, false, sharedWith)
 	if err != nil {
-		t.Fatalf("EnsureSecurityGroup() error = %v", err)
+		t.Fatalf("ensureSecurityGroup() error = %v", err)
 	}
 
 	group := ec2Client.groups[SecurityGroupIDFromARN(arn)]
@@ -173,10 +187,10 @@ func TestEnsureSecurityGroup_MySQLUsesPort3306(t *testing.T) {
 	k8sClient := fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(consumer).Build()
 	sharedWith := []depsv1alpha1.SharedWithEntry{{Namespace: "fulfillment", Name: "fulfillment-service"}}
 
-	arn, err := EnsureSecurityGroup(context.Background(), rdsClient, ec2Client, k8sClient,
+	arn, err := ensureSecurityGroup(context.Background(), rdsClient, ec2Client, k8sClient,
 		"default", "checkout-service", "uid-1", "orders-db", "prod-private-data-tier", "mysql", testRegion, testAccountID, false, sharedWith)
 	if err != nil {
-		t.Fatalf("EnsureSecurityGroup() error = %v", err)
+		t.Fatalf("ensureSecurityGroup() error = %v", err)
 	}
 	group := ec2Client.groups[SecurityGroupIDFromARN(arn)]
 	if len(group.ingress) != 1 || group.ingress[0].fromPort != 3306 {
@@ -197,7 +211,7 @@ func TestEnsureSecurityGroup_SkipsIngressForConsumerWithoutPublishedPodIdentity(
 	k8sClient := fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(consumer).Build()
 	sharedWith := []depsv1alpha1.SharedWithEntry{{Namespace: "fulfillment", Name: "fulfillment-service"}}
 
-	arn, err := EnsureSecurityGroup(context.Background(), rdsClient, ec2Client, k8sClient,
+	arn, err := ensureSecurityGroup(context.Background(), rdsClient, ec2Client, k8sClient,
 		"default", "checkout-service", "uid-1", "orders-db", "prod-private-data-tier", "postgres", testRegion, testAccountID, false, sharedWith)
 	if err != nil {
 		t.Fatalf("expected no error for an unresolved forward reference, got %v", err)
@@ -214,7 +228,7 @@ func TestEnsureSecurityGroup_SkipsIngressForNonexistentConsumerCR(t *testing.T) 
 	k8sClient := fake.NewClientBuilder().WithScheme(newScheme(t)).Build() // consumer CR doesn't exist at all
 	sharedWith := []depsv1alpha1.SharedWithEntry{{Namespace: "fulfillment", Name: "fulfillment-service"}}
 
-	arn, err := EnsureSecurityGroup(context.Background(), rdsClient, ec2Client, k8sClient,
+	arn, err := ensureSecurityGroup(context.Background(), rdsClient, ec2Client, k8sClient,
 		"default", "checkout-service", "uid-1", "orders-db", "prod-private-data-tier", "postgres", testRegion, testAccountID, false, sharedWith)
 	if err != nil {
 		t.Fatalf("expected no error when the consumer CR doesn't exist yet, got %v", err)
@@ -233,18 +247,18 @@ func TestEnsureSecurityGroup_ReassertingIngressMakesNoWrite(t *testing.T) {
 	k8sClient := fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(consumer).Build()
 	sharedWith := []depsv1alpha1.SharedWithEntry{{Namespace: "fulfillment", Name: "fulfillment-service"}}
 
-	if _, err := EnsureSecurityGroup(context.Background(), rdsClient, ec2Client, k8sClient,
+	if _, err := ensureSecurityGroup(context.Background(), rdsClient, ec2Client, k8sClient,
 		"default", "checkout-service", "uid-1", "orders-db", "prod-private-data-tier", "postgres", testRegion, testAccountID, false, sharedWith); err != nil {
-		t.Fatalf("first EnsureSecurityGroup() error = %v", err)
+		t.Fatalf("first ensureSecurityGroup() error = %v", err)
 	}
 	if ec2Client.authorizeSecurityGroupIngressCalls != 1 {
 		t.Fatalf("expected exactly one real Authorize call after the first pass, got %d", ec2Client.authorizeSecurityGroupIngressCalls)
 	}
 
-	arn, err := EnsureSecurityGroup(context.Background(), rdsClient, ec2Client, k8sClient,
+	arn, err := ensureSecurityGroup(context.Background(), rdsClient, ec2Client, k8sClient,
 		"default", "checkout-service", "uid-1", "orders-db", "prod-private-data-tier", "postgres", testRegion, testAccountID, false, sharedWith)
 	if err != nil {
-		t.Fatalf("second EnsureSecurityGroup() error = %v", err)
+		t.Fatalf("second ensureSecurityGroup() error = %v", err)
 	}
 	if ec2Client.authorizeSecurityGroupIngressCalls != 1 || ec2Client.revokeSecurityGroupIngressCalls != 0 {
 		t.Errorf("a pass with every rule in place made %d Authorize and %d Revoke calls in total, want 1 and 0",
@@ -267,10 +281,10 @@ func TestEnsureSecurityGroup_GrantsEveryMissingConsumerInOneCall(t *testing.T) {
 	}
 	ensure := func() string {
 		t.Helper()
-		arn, err := EnsureSecurityGroup(context.Background(), rdsClient, ec2Client, k8sClient,
+		arn, err := ensureSecurityGroup(context.Background(), rdsClient, ec2Client, k8sClient,
 			"default", "checkout-service", "uid-1", "orders-db", "prod-private-data-tier", "postgres", testRegion, testAccountID, false, sharedWith)
 		if err != nil {
-			t.Fatalf("EnsureSecurityGroup() error = %v", err)
+			t.Fatalf("ensureSecurityGroup() error = %v", err)
 		}
 		return arn
 	}
@@ -304,10 +318,10 @@ func TestEnsureSecurityGroup_ADuplicateGrantFromARaceIsNotAnError(t *testing.T) 
 	consumer := newConsumerWithPodIdentity("fulfillment", "fulfillment-service", "arn:aws:ec2:us-east-1:123456789012:security-group/sg-consumer1")
 	k8sClient := fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(consumer).Build()
 
-	if _, err := EnsureSecurityGroup(context.Background(), rdsClient, ec2Client, k8sClient,
+	if _, err := ensureSecurityGroup(context.Background(), rdsClient, ec2Client, k8sClient,
 		"default", "checkout-service", "uid-1", "orders-db", "prod-private-data-tier", "postgres", testRegion, testAccountID, false,
 		[]depsv1alpha1.SharedWithEntry{{Namespace: "fulfillment", Name: "fulfillment-service"}}); err != nil {
-		t.Fatalf("EnsureSecurityGroup() error = %v", err)
+		t.Fatalf("ensureSecurityGroup() error = %v", err)
 	}
 }
 
@@ -323,10 +337,10 @@ func TestEnsureSecurityGroup_MultipleConsumers_GrantsOnlyTheResolvedOne(t *testi
 		{Namespace: "analytics", Name: "analytics-service"},
 	}
 
-	arn, err := EnsureSecurityGroup(context.Background(), rdsClient, ec2Client, k8sClient,
+	arn, err := ensureSecurityGroup(context.Background(), rdsClient, ec2Client, k8sClient,
 		"default", "checkout-service", "uid-1", "orders-db", "prod-private-data-tier", "postgres", testRegion, testAccountID, false, sharedWith)
 	if err != nil {
-		t.Fatalf("EnsureSecurityGroup() error = %v", err)
+		t.Fatalf("ensureSecurityGroup() error = %v", err)
 	}
 	group := ec2Client.groups[SecurityGroupIDFromARN(arn)]
 	if len(group.ingress) != 1 {
@@ -343,7 +357,7 @@ func TestEnsureSecurityGroup_PropagatesVPCResolutionFailure(t *testing.T) {
 	ec2Client := newFakeEC2()
 	k8sClient := fake.NewClientBuilder().WithScheme(newScheme(t)).Build()
 
-	_, err := EnsureSecurityGroup(context.Background(), rdsClient, ec2Client, k8sClient,
+	_, err := ensureSecurityGroup(context.Background(), rdsClient, ec2Client, k8sClient,
 		"default", "checkout-service", "uid-1", "orders-db", "prod-private-data-tier", "postgres", testRegion, testAccountID, false, nil)
 	if err == nil {
 		t.Fatal("expected an error when VPC resolution fails")
@@ -359,7 +373,7 @@ func TestEnsureSecurityGroup_PropagatesCreateSecurityGroupFailure(t *testing.T) 
 	ec2Client.createSecurityGroupErr = &fakeAWSError{code: "ThrottlingException", fault: smithy.FaultClient}
 	k8sClient := fake.NewClientBuilder().WithScheme(newScheme(t)).Build()
 
-	_, err := EnsureSecurityGroup(context.Background(), rdsClient, ec2Client, k8sClient,
+	_, err := ensureSecurityGroup(context.Background(), rdsClient, ec2Client, k8sClient,
 		"default", "checkout-service", "uid-1", "orders-db", "prod-private-data-tier", "postgres", testRegion, testAccountID, false, nil)
 	if err == nil {
 		t.Fatal("expected an error when CreateSecurityGroup fails")
@@ -378,7 +392,7 @@ func TestEnsureSecurityGroup_ADuplicateGroupIsRetriedNotRefused(t *testing.T) {
 	ec2Client.createSecurityGroupErr = &fakeAWSError{code: errCodeInvalidGroupDuplicate, fault: smithy.FaultClient}
 	k8sClient := fake.NewClientBuilder().WithScheme(newScheme(t)).Build()
 
-	_, err := EnsureSecurityGroup(context.Background(), rdsClient, ec2Client, k8sClient,
+	_, err := ensureSecurityGroup(context.Background(), rdsClient, ec2Client, k8sClient,
 		"default", "checkout-service", "uid-1", "orders-db", "prod-private-data-tier", "postgres", testRegion, testAccountID, false, nil)
 
 	var reconcileErr *cloudctlaws.ReconcileError
@@ -387,7 +401,7 @@ func TestEnsureSecurityGroup_ADuplicateGroupIsRetriedNotRefused(t *testing.T) {
 	}
 
 	ec2Client.createSecurityGroupErr = nil
-	if _, err := EnsureSecurityGroup(context.Background(), rdsClient, ec2Client, k8sClient,
+	if _, err := ensureSecurityGroup(context.Background(), rdsClient, ec2Client, k8sClient,
 		"default", "checkout-service", "uid-1", "orders-db", "prod-private-data-tier", "postgres", testRegion, testAccountID, false, nil); err != nil {
 		t.Fatalf("the next pass should succeed once the group is visible: %v", err)
 	}
@@ -401,7 +415,7 @@ func TestEnsureSecurityGroup_PropagatesAuthorizeIngressFailure_WhenNotDuplicate(
 	k8sClient := fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(consumer).Build()
 	sharedWith := []depsv1alpha1.SharedWithEntry{{Namespace: "fulfillment", Name: "fulfillment-service"}}
 
-	_, err := EnsureSecurityGroup(context.Background(), rdsClient, ec2Client, k8sClient,
+	_, err := ensureSecurityGroup(context.Background(), rdsClient, ec2Client, k8sClient,
 		"default", "checkout-service", "uid-1", "orders-db", "prod-private-data-tier", "postgres", testRegion, testAccountID, false, sharedWith)
 	if err == nil {
 		t.Fatal("expected a real (non-duplicate) Authorize failure to surface as an error")
@@ -421,10 +435,10 @@ func TestEnsureSecurityGroup_RevokesIngressForRemovedConsumer(t *testing.T) {
 		{Namespace: "fulfillment", Name: "fulfillment-service"},
 		{Namespace: "analytics", Name: "analytics-service"},
 	}
-	arn, err := EnsureSecurityGroup(context.Background(), rdsClient, ec2Client, k8sClient,
+	arn, err := ensureSecurityGroup(context.Background(), rdsClient, ec2Client, k8sClient,
 		"default", "checkout-service", "uid-1", "orders-db", "prod-private-data-tier", "postgres", testRegion, testAccountID, false, bothShared)
 	if err != nil {
-		t.Fatalf("first EnsureSecurityGroup() error = %v", err)
+		t.Fatalf("first ensureSecurityGroup() error = %v", err)
 	}
 	group := ec2Client.groups[SecurityGroupIDFromARN(arn)]
 	if len(group.ingress) != 2 {
@@ -433,10 +447,10 @@ func TestEnsureSecurityGroup_RevokesIngressForRemovedConsumer(t *testing.T) {
 
 	// fulfillment-service revoked from sharedWith - only analytics remains.
 	onlyAnalytics := []depsv1alpha1.SharedWithEntry{{Namespace: "analytics", Name: "analytics-service"}}
-	_, err = EnsureSecurityGroup(context.Background(), rdsClient, ec2Client, k8sClient,
+	_, err = ensureSecurityGroup(context.Background(), rdsClient, ec2Client, k8sClient,
 		"default", "checkout-service", "uid-1", "orders-db", "prod-private-data-tier", "postgres", testRegion, testAccountID, false, onlyAnalytics)
 	if err != nil {
-		t.Fatalf("second EnsureSecurityGroup() error = %v", err)
+		t.Fatalf("second ensureSecurityGroup() error = %v", err)
 	}
 
 	if len(group.ingress) != 1 || group.ingress[0].sourceGroupID != "sg-consumer2" {
@@ -454,17 +468,17 @@ func TestEnsureSecurityGroup_RevokesAllIngressWhenSharedWithEmptied(t *testing.T
 	k8sClient := fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(consumer).Build()
 	sharedWith := []depsv1alpha1.SharedWithEntry{{Namespace: "fulfillment", Name: "fulfillment-service"}}
 
-	arn, err := EnsureSecurityGroup(context.Background(), rdsClient, ec2Client, k8sClient,
+	arn, err := ensureSecurityGroup(context.Background(), rdsClient, ec2Client, k8sClient,
 		"default", "checkout-service", "uid-1", "orders-db", "prod-private-data-tier", "postgres", testRegion, testAccountID, false, sharedWith)
 	if err != nil {
-		t.Fatalf("first EnsureSecurityGroup() error = %v", err)
+		t.Fatalf("first ensureSecurityGroup() error = %v", err)
 	}
 
 	// sharedWith emptied entirely - this consumer (and everyone else) is revoked.
-	_, err = EnsureSecurityGroup(context.Background(), rdsClient, ec2Client, k8sClient,
+	_, err = ensureSecurityGroup(context.Background(), rdsClient, ec2Client, k8sClient,
 		"default", "checkout-service", "uid-1", "orders-db", "prod-private-data-tier", "postgres", testRegion, testAccountID, false, nil)
 	if err != nil {
-		t.Fatalf("second EnsureSecurityGroup() error = %v", err)
+		t.Fatalf("second ensureSecurityGroup() error = %v", err)
 	}
 
 	group := ec2Client.groups[SecurityGroupIDFromARN(arn)]
@@ -483,20 +497,20 @@ func TestEnsureSecurityGroup_IgnoresRulesOnADifferentPort(t *testing.T) {
 	ec2Client := newFakeEC2()
 	k8sClient := fake.NewClientBuilder().WithScheme(newScheme(t)).Build()
 
-	arn, err := EnsureSecurityGroup(context.Background(), rdsClient, ec2Client, k8sClient,
+	arn, err := ensureSecurityGroup(context.Background(), rdsClient, ec2Client, k8sClient,
 		"default", "checkout-service", "uid-1", "orders-db", "prod-private-data-tier", "postgres", testRegion, testAccountID, false, nil)
 	if err != nil {
-		t.Fatalf("EnsureSecurityGroup() error = %v", err)
+		t.Fatalf("ensureSecurityGroup() error = %v", err)
 	}
 	groupID := SecurityGroupIDFromARN(arn)
 	ec2Client.groups[groupID].ingress = append(ec2Client.groups[groupID].ingress, fakeIngressRule{sourceGroupID: "sg-unrelated", fromPort: 9999, toPort: 9999})
 
 	// Reconcile again with still-empty sharedWith - must not touch the
 	// foreign, different-port rule.
-	_, err = EnsureSecurityGroup(context.Background(), rdsClient, ec2Client, k8sClient,
+	_, err = ensureSecurityGroup(context.Background(), rdsClient, ec2Client, k8sClient,
 		"default", "checkout-service", "uid-1", "orders-db", "prod-private-data-tier", "postgres", testRegion, testAccountID, false, nil)
 	if err != nil {
-		t.Fatalf("second EnsureSecurityGroup() error = %v", err)
+		t.Fatalf("second ensureSecurityGroup() error = %v", err)
 	}
 
 	group := ec2Client.groups[groupID]
@@ -515,13 +529,13 @@ func TestEnsureSecurityGroup_NoRevokeCallsWhenNothingStale(t *testing.T) {
 	k8sClient := fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(consumer).Build()
 	sharedWith := []depsv1alpha1.SharedWithEntry{{Namespace: "fulfillment", Name: "fulfillment-service"}}
 
-	if _, err := EnsureSecurityGroup(context.Background(), rdsClient, ec2Client, k8sClient,
+	if _, err := ensureSecurityGroup(context.Background(), rdsClient, ec2Client, k8sClient,
 		"default", "checkout-service", "uid-1", "orders-db", "prod-private-data-tier", "postgres", testRegion, testAccountID, false, sharedWith); err != nil {
-		t.Fatalf("first EnsureSecurityGroup() error = %v", err)
+		t.Fatalf("first ensureSecurityGroup() error = %v", err)
 	}
-	if _, err := EnsureSecurityGroup(context.Background(), rdsClient, ec2Client, k8sClient,
+	if _, err := ensureSecurityGroup(context.Background(), rdsClient, ec2Client, k8sClient,
 		"default", "checkout-service", "uid-1", "orders-db", "prod-private-data-tier", "postgres", testRegion, testAccountID, false, sharedWith); err != nil {
-		t.Fatalf("second EnsureSecurityGroup() error = %v", err)
+		t.Fatalf("second ensureSecurityGroup() error = %v", err)
 	}
 
 	if ec2Client.revokeSecurityGroupIngressCalls != 0 {
@@ -537,17 +551,17 @@ func TestEnsureSecurityGroup_SwapsConsumer_RevokesOldGrantsNewInOnePass(t *testi
 	k8sClient := fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(oldConsumer, newConsumer).Build()
 
 	oldShared := []depsv1alpha1.SharedWithEntry{{Namespace: "fulfillment", Name: "fulfillment-service"}}
-	arn, err := EnsureSecurityGroup(context.Background(), rdsClient, ec2Client, k8sClient,
+	arn, err := ensureSecurityGroup(context.Background(), rdsClient, ec2Client, k8sClient,
 		"default", "checkout-service", "uid-1", "orders-db", "prod-private-data-tier", "postgres", testRegion, testAccountID, false, oldShared)
 	if err != nil {
-		t.Fatalf("first EnsureSecurityGroup() error = %v", err)
+		t.Fatalf("first ensureSecurityGroup() error = %v", err)
 	}
 
 	newShared := []depsv1alpha1.SharedWithEntry{{Namespace: "analytics", Name: "analytics-service"}}
-	_, err = EnsureSecurityGroup(context.Background(), rdsClient, ec2Client, k8sClient,
+	_, err = ensureSecurityGroup(context.Background(), rdsClient, ec2Client, k8sClient,
 		"default", "checkout-service", "uid-1", "orders-db", "prod-private-data-tier", "postgres", testRegion, testAccountID, false, newShared)
 	if err != nil {
-		t.Fatalf("second EnsureSecurityGroup() error = %v", err)
+		t.Fatalf("second ensureSecurityGroup() error = %v", err)
 	}
 
 	group := ec2Client.groups[SecurityGroupIDFromARN(arn)]
@@ -564,10 +578,10 @@ func TestEnsureSecurityGroup_RevokeNotFound_TreatedAsSuccess(t *testing.T) {
 	ec2Client := newFakeEC2()
 	k8sClient := fake.NewClientBuilder().WithScheme(newScheme(t)).Build()
 
-	arn, err := EnsureSecurityGroup(context.Background(), rdsClient, ec2Client, k8sClient,
+	arn, err := ensureSecurityGroup(context.Background(), rdsClient, ec2Client, k8sClient,
 		"default", "checkout-service", "uid-1", "orders-db", "prod-private-data-tier", "postgres", testRegion, testAccountID, false, nil)
 	if err != nil {
-		t.Fatalf("EnsureSecurityGroup() error = %v", err)
+		t.Fatalf("ensureSecurityGroup() error = %v", err)
 	}
 	groupID := SecurityGroupIDFromARN(arn)
 	// Seed a stale rule directly into the fake's described state without
@@ -578,7 +592,7 @@ func TestEnsureSecurityGroup_RevokeNotFound_TreatedAsSuccess(t *testing.T) {
 	ec2Client.groups[groupID].ingress = append(ec2Client.groups[groupID].ingress, fakeIngressRule{sourceGroupID: "sg-ghost", fromPort: 5432, toPort: 5432})
 	ec2Client.revokeSecurityGroupIngressErr = &fakeAWSError{code: "InvalidPermission.NotFound", fault: smithy.FaultClient}
 
-	_, err = EnsureSecurityGroup(context.Background(), rdsClient, ec2Client, k8sClient,
+	_, err = ensureSecurityGroup(context.Background(), rdsClient, ec2Client, k8sClient,
 		"default", "checkout-service", "uid-1", "orders-db", "prod-private-data-tier", "postgres", testRegion, testAccountID, false, nil)
 	if err != nil {
 		t.Fatalf("expected InvalidPermission.NotFound on revoke to be treated as success, got %v", err)
@@ -590,16 +604,16 @@ func TestEnsureSecurityGroup_PropagatesRevokeFailure_WhenNotNotFound(t *testing.
 	ec2Client := newFakeEC2()
 	k8sClient := fake.NewClientBuilder().WithScheme(newScheme(t)).Build()
 
-	arn, err := EnsureSecurityGroup(context.Background(), rdsClient, ec2Client, k8sClient,
+	arn, err := ensureSecurityGroup(context.Background(), rdsClient, ec2Client, k8sClient,
 		"default", "checkout-service", "uid-1", "orders-db", "prod-private-data-tier", "postgres", testRegion, testAccountID, false, nil)
 	if err != nil {
-		t.Fatalf("EnsureSecurityGroup() error = %v", err)
+		t.Fatalf("ensureSecurityGroup() error = %v", err)
 	}
 	groupID := SecurityGroupIDFromARN(arn)
 	ec2Client.groups[groupID].ingress = append(ec2Client.groups[groupID].ingress, fakeIngressRule{sourceGroupID: "sg-stale", fromPort: 5432, toPort: 5432})
 	ec2Client.revokeSecurityGroupIngressErr = &fakeAWSError{code: "ThrottlingException", fault: smithy.FaultClient}
 
-	_, err = EnsureSecurityGroup(context.Background(), rdsClient, ec2Client, k8sClient,
+	_, err = ensureSecurityGroup(context.Background(), rdsClient, ec2Client, k8sClient,
 		"default", "checkout-service", "uid-1", "orders-db", "prod-private-data-tier", "postgres", testRegion, testAccountID, false, nil)
 	if err == nil {
 		t.Fatal("expected a real (non-NotFound) Revoke failure to surface as an error")
@@ -649,7 +663,7 @@ func existingGroupWithTags(t *testing.T, ec2Client *fakeEC2, tags map[string]str
 func ensureGroup(t *testing.T, rdsClient *fakeRDS, ec2Client *fakeEC2, adopt bool) (string, error) {
 	t.Helper()
 	k8sClient := fake.NewClientBuilder().WithScheme(newScheme(t)).Build()
-	return EnsureSecurityGroup(context.Background(), rdsClient, ec2Client, k8sClient,
+	return ensureSecurityGroup(context.Background(), rdsClient, ec2Client, k8sClient,
 		"default", "checkout-service", "uid-1", "orders-db", "prod-private-data-tier", "postgres", testRegion, testAccountID, adopt, nil)
 }
 
@@ -691,7 +705,7 @@ func TestEnsureSecurityGroup_AdoptTakesUntaggedOrStaleGroupButNeverAnotherCRs(t 
 		rdsClient, ec2Client := newFakeRDS(), newFakeEC2()
 		id := existingGroupWithTags(t, ec2Client, map[string]string{})
 		if _, err := ensureGroup(t, rdsClient, ec2Client, true); err != nil {
-			t.Fatalf("EnsureSecurityGroup() error = %v", err)
+			t.Fatalf("ensureSecurityGroup() error = %v", err)
 		}
 		if !cloudctlaws.IsOwnedBy(ec2Client.groups[id].tags, "default", "checkout-service", "uid-1") {
 			t.Errorf("expected the adopted group to be tagged as owned, got %v", ec2Client.groups[id].tags)
@@ -705,7 +719,7 @@ func TestEnsureSecurityGroup_AdoptTakesUntaggedOrStaleGroupButNeverAnotherCRs(t 
 			cloudctlaws.OwnerUIDTagKey: "uid-old",
 		})
 		if _, err := ensureGroup(t, rdsClient, ec2Client, true); err != nil {
-			t.Fatalf("EnsureSecurityGroup() error = %v", err)
+			t.Fatalf("ensureSecurityGroup() error = %v", err)
 		}
 		if !cloudctlaws.IsOwnedBy(ec2Client.groups[id].tags, "default", "checkout-service", "uid-1") {
 			t.Errorf("expected the UID tag to be taken over, got %v", ec2Client.groups[id].tags)
@@ -739,10 +753,10 @@ func grantedGroups(ec2Client *fakeEC2, instanceGroupARN string) []string {
 
 func ensureInstanceGroup(t *testing.T, ec2Client *fakeEC2, k8sClient client.Client, sharedWith ...depsv1alpha1.SharedWithEntry) string {
 	t.Helper()
-	arn, err := EnsureSecurityGroup(context.Background(), newFakeRDS(), ec2Client, k8sClient,
+	arn, err := ensureSecurityGroup(context.Background(), newFakeRDS(), ec2Client, k8sClient,
 		"default", "checkout-service", "uid-1", "orders-db", "prod-private-data-tier", "postgres", testRegion, testAccountID, false, sharedWith)
 	if err != nil {
-		t.Fatalf("EnsureSecurityGroup() error = %v", err)
+		t.Fatalf("ensureSecurityGroup() error = %v", err)
 	}
 	return arn
 }
@@ -945,7 +959,7 @@ func TestEnsureSecurityGroup_KeepsAConsumersIngressWhenItCannotBeRead(t *testing
 	arn := ensureInstanceGroup(t, ec2Client, k8sClient, fulfillmentShare)
 
 	failing = true
-	_, err := EnsureSecurityGroup(context.Background(), newFakeRDS(), ec2Client, k8sClient,
+	_, err := ensureSecurityGroup(context.Background(), newFakeRDS(), ec2Client, k8sClient,
 		"default", "checkout-service", "uid-1", "orders-db", "prod-private-data-tier", "postgres", testRegion, testAccountID, false,
 		[]depsv1alpha1.SharedWithEntry{fulfillmentShare})
 	if err == nil {
@@ -1034,11 +1048,11 @@ func TestEnsureSecurityGroup_AConsumerListedTwiceIsStillGranted(t *testing.T) {
 	k8sClient := fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(consumer).Build()
 	entry := depsv1alpha1.SharedWithEntry{Namespace: "fulfillment", Name: "fulfillment-service"}
 
-	arn, err := EnsureSecurityGroup(context.Background(), rdsClient, ec2Client, k8sClient,
+	arn, err := ensureSecurityGroup(context.Background(), rdsClient, ec2Client, k8sClient,
 		"default", "checkout-service", "uid-1", "orders-db", "prod-private-data-tier", "postgres", testRegion, testAccountID, false,
 		[]depsv1alpha1.SharedWithEntry{entry, entry})
 	if err != nil {
-		t.Fatalf("EnsureSecurityGroup() error = %v", err)
+		t.Fatalf("ensureSecurityGroup() error = %v", err)
 	}
 	if got := len(ec2Client.groups[SecurityGroupIDFromARN(arn)].ingress); got != 1 {
 		t.Errorf("rules = %d, want the consumer granted once", got)

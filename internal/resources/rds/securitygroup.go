@@ -64,27 +64,6 @@ func enginePort(engine string) int32 {
 	return 3306 // mysql, mariadb
 }
 
-// EnsureSecurityGroup creates and owns one security group dedicated to
-// exactly this RDS instance - never a pre-existing or shared one, so
-// nobody else should ever be modifying it, and this package's own
-// drift-correction for it (the ingress rules below) can safely treat its
-// own desired state as authoritative, unlike a shared security group
-// where an external change might be a deliberate security decision, not
-// drift to correct. Returns the security group's ARN, for the caller to
-// derive the bare ID from when attaching it via CreateDBInstance's
-// VpcSecurityGroupIds.
-func EnsureSecurityGroup(
-	ctx context.Context,
-	rdsClient rdsAPI,
-	ec2Client cloudctlaws.EC2Client,
-	k8sClient client.Client,
-	namespace, crName, crUID, resourceName, dbSubnetGroupName, engine, region, accountID string,
-	adopt bool,
-	sharedWith []depsv1alpha1.SharedWithEntry,
-) (securityGroupARN string, err error) {
-	return ensureInstanceSecurityGroup(ctx, rdsClient, ec2Client, k8sClient, namespace, crName, crUID, resourceName, dbSubnetGroupName, engine, region, accountID, adopt, sharedWith, "")
-}
-
 // narrowInstanceIngress removes the rules of consumers that are no longer
 // shared with, and adds nothing, so it can only ever reduce access. It does
 // nothing when the recorded group is missing: there is no rule to remove, and
@@ -115,11 +94,13 @@ func securityGroupName(namespace, crName, resourceType, key string) string {
 	return "g-" + cloudctlaws.ResourceName(namespace, crName, resourceType, key, maxLen-len("g-"))
 }
 
-// ensureInstanceSecurityGroup is EnsureSecurityGroup given the ARN of the
-// group the ledger already records for this instance, if any. A recorded
-// group that still exists and is tagged as ours is used as it is: the
-// instance's subnet group can't change and a subnet group's VPC is
-// immutable, so there is no need to look either up again.
+// ensureInstanceSecurityGroup creates and owns one security group dedicated
+// to this RDS instance, never a shared one, so its ingress rules can be
+// corrected without overriding someone else's decision. It returns the
+// group's ARN. recordedARN is the group the ledger already records, if any: a
+// recorded group that still exists and is tagged as ours is used as it is,
+// since the instance's subnet group can't change and a subnet group's VPC is
+// immutable.
 func ensureInstanceSecurityGroup(
 	ctx context.Context,
 	rdsClient rdsAPI,
