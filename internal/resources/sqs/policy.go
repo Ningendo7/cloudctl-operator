@@ -89,31 +89,35 @@ func addPendingDeletionDeny(ctx context.Context, client sqsAPI, queueURL, queueA
 // deleted, so a deny left from when it was (the ledger can lose that fact)
 // would silently refuse every send. Other statements, the SNS delivery grants
 // among them, are kept, and nothing is written when the policy already says
-// this.
-func reconcileDeclaredPolicy(ctx context.Context, client sqsAPI, queueURL, queueARN string, recordEvent status.EventRecorder) error {
+// this. pending is true while the ledger still records the queue's pending
+// deletion: the cleanup in the same pass cancels it and lifts its deny.
+func reconcileDeclaredPolicy(ctx context.Context, client sqsAPI, queueURL, queueARN string, pending bool, recordEvent status.EventRecorder) error {
 	doc, err := readPolicy(ctx, client, queueURL)
 	if err != nil {
 		return wrapAWSError(err, "reading the queue's policy")
 	}
-	return reconcileDeclaredPolicyDoc(ctx, client, queueURL, queueARN, doc, recordEvent)
+	return reconcileDeclaredPolicyDoc(ctx, client, queueURL, queueARN, doc, pending, recordEvent)
 }
 
 // reconcileDeclaredPolicyFrom is reconcileDeclaredPolicy with the policy
 // already read.
-func reconcileDeclaredPolicyFrom(ctx context.Context, client sqsAPI, queueURL, queueARN, raw string, recordEvent status.EventRecorder) error {
+func reconcileDeclaredPolicyFrom(ctx context.Context, client sqsAPI, queueURL, queueARN, raw string, pending bool, recordEvent status.EventRecorder) error {
 	doc, err := parsePolicy(raw)
 	if err != nil {
 		return wrapAWSError(err, "reading the queue's policy")
 	}
-	return reconcileDeclaredPolicyDoc(ctx, client, queueURL, queueARN, doc, recordEvent)
+	return reconcileDeclaredPolicyDoc(ctx, client, queueURL, queueARN, doc, pending, recordEvent)
 }
 
-func reconcileDeclaredPolicyDoc(ctx context.Context, client sqsAPI, queueURL, queueARN string, doc policyDocument, recordEvent status.EventRecorder) error {
+func reconcileDeclaredPolicyDoc(ctx context.Context, client sqsAPI, queueURL, queueARN string, doc policyDocument, pending bool, recordEvent status.EventRecorder) error {
 	statements, changed, err := awspolicy.Upsert(doc.Statement, awspolicy.InsecureTransportSid, awspolicy.DenyInsecureTransport("sqs:*", queueARN))
 	if err != nil {
 		return err
 	}
-	statements, lifted := awspolicy.Remove(statements, pendingDeletionDenySid)
+	lifted := false
+	if !pending {
+		statements, lifted = awspolicy.Remove(statements, pendingDeletionDenySid)
+	}
 	if !changed && !lifted {
 		return nil
 	}

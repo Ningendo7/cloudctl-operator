@@ -47,6 +47,21 @@ func FindManagedResource(resources []depsv1alpha1.ManagedResource, resourceType,
 	return depsv1alpha1.ManagedResource{}, false
 }
 
+// KeepRecorded copies onto a rebuilt entry what the check that rebuilt it
+// can't know: when the resource was created, and a pending deletion, which
+// the cleanup in the same pass cancels, lifting its deny. Without it, a
+// resource declared again after its trust window had no deletion left to
+// cancel.
+func KeepRecorded(resources []depsv1alpha1.ManagedResource, entry *depsv1alpha1.ManagedResource) {
+	existing, found := FindManagedResource(resources, entry.Type, entry.Name)
+	if !found {
+		return
+	}
+	entry.CreatedAt = existing.CreatedAt
+	entry.PendingDeletionSince = existing.PendingDeletionSince
+	entry.LastEmptyCheckAt = existing.LastEmptyCheckAt
+}
+
 // HasManagedResource reports whether the ledger has an entry for the given
 // type/name.
 func HasManagedResource(resources []depsv1alpha1.ManagedResource, resourceType, name string) bool {

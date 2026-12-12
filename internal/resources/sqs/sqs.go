@@ -284,10 +284,11 @@ func ensureSingleQueue(
 	if !status.VerifiedSince(before, entry) {
 		return ledger, queueURL, nil
 	}
+	pending := entry.PendingDeletionSince != nil
 	if policy != nil {
-		return ledger, queueURL, reconcileDeclaredPolicyFrom(ctx, awsClient, queueURL, entry.ARN, *policy, recordEvent)
+		return ledger, queueURL, reconcileDeclaredPolicyFrom(ctx, awsClient, queueURL, entry.ARN, *policy, pending, recordEvent)
 	}
-	return ledger, queueURL, reconcileDeclaredPolicy(ctx, awsClient, queueURL, entry.ARN, recordEvent)
+	return ledger, queueURL, reconcileDeclaredPolicy(ctx, awsClient, queueURL, entry.ARN, pending, recordEvent)
 }
 
 // ensureQueueExists is ensureSingleQueue without the transport-security
@@ -688,21 +689,18 @@ func recordVerifiedARN(
 	ledger []depsv1alpha1.ManagedResource,
 ) []depsv1alpha1.ManagedResource {
 	now := metav1.Now()
-	createdAt := now
-	if existing, existingFound := status.FindManagedResource(ledger, resourceType, ledgerName); existingFound {
-		createdAt = existing.CreatedAt
-	}
-
-	status.UpsertManagedResource(&ledger, depsv1alpha1.ManagedResource{
+	entry := depsv1alpha1.ManagedResource{
 		Type:           resourceType,
 		Name:           ledgerName,
 		ARN:            arn,
 		State:          depsv1alpha1.ManagedResourceStateVerified,
 		DeletionPolicy: deletionPolicy,
 		Force:          force,
-		CreatedAt:      createdAt,
+		CreatedAt:      now,
 		LastVerifiedAt: &now,
-	})
+	}
+	status.KeepRecorded(ledger, &entry)
+	status.UpsertManagedResource(&ledger, entry)
 	return ledger
 }
 

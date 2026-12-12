@@ -244,7 +244,8 @@ func ensureBucket(
 	if err := reconcileBucketAttributes(ctx, awsClient, bucket, opts); err != nil {
 		return ledger, wrapAWSError(err, "reconciling bucket attributes")
 	}
-	if err := reconcileTransportSecurity(ctx, awsClient, bucket, recordEvent); err != nil {
+	pending := existing.PendingDeletionSince != nil
+	if err := reconcileTransportSecurity(ctx, awsClient, bucket, pending, recordEvent); err != nil {
 		return ledger, err
 	}
 	warnIfPublic(ctx, awsClient, bucket, recordEvent)
@@ -767,21 +768,19 @@ func buildLifecycleRules(rules []depsv1alpha1.S3LifecycleRule) []types.Lifecycle
 
 func recordVerified(ledger []depsv1alpha1.ManagedResource, ledgerName, arn string, opts bucketOptions) []depsv1alpha1.ManagedResource {
 	now := metav1.Now()
-	createdAt := now
-	if existing, existingFound := status.FindManagedResource(ledger, resourceType, ledgerName); existingFound {
-		createdAt = existing.CreatedAt
-	}
-	status.UpsertManagedResource(&ledger, depsv1alpha1.ManagedResource{
+	entry := depsv1alpha1.ManagedResource{
 		Type:             resourceType,
 		Name:             ledgerName,
 		ARN:              arn,
 		State:            depsv1alpha1.ManagedResourceStateVerified,
 		DeletionPolicy:   opts.deletionPolicy,
 		Force:            opts.force,
-		CreatedAt:        createdAt,
+		CreatedAt:        now,
 		LastVerifiedAt:   &now,
 		LifecycleRuleIDs: opts.lifecycleRuleIDs(),
-	})
+	}
+	status.KeepRecorded(ledger, &entry)
+	status.UpsertManagedResource(&ledger, entry)
 	return ledger
 }
 

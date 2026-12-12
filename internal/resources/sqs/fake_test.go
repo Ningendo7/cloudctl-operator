@@ -63,6 +63,7 @@ type fakeSQS struct {
 	// normal queue-state manipulation can't reach.
 	createQueueErr error
 	getQueueUrlErr error
+	setPolicyErr   error // fails a SetQueueAttributes that writes the policy
 	// notReadableAfterCreate makes the next GetQueueAttributes after a
 	// CreateQueue answer QueueDoesNotExist, as SQS can for about a second.
 	notReadableAfterCreate bool
@@ -163,6 +164,9 @@ func (f *fakeSQS) SetQueueAttributes(_ context.Context, in *sqs.SetQueueAttribut
 		return nil, fmt.Errorf("queue not found: %s", *in.QueueUrl)
 	}
 	if policy, ok := in.Attributes[string(types.QueueAttributeNamePolicy)]; ok {
+		if f.setPolicyErr != nil {
+			return nil, f.setPolicyErr
+		}
 		q.policy = policy
 	}
 	if q.attributes == nil {

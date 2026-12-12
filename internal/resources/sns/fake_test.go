@@ -48,6 +48,7 @@ type fakeSNS struct {
 
 	createTopicErr         error
 	listTagsForResourceErr error
+	setPolicyErr           error // fails a SetTopicAttributes that writes the policy
 
 	// listSubscriptionsByTopicCalls is a plain, unconditional call counter -
 	// unlike fakeTopic's own listSubsCallCount, resetting this one doesn't
@@ -104,6 +105,9 @@ func (f *fakeSNS) SetTopicAttributes(_ context.Context, in *sns.SetTopicAttribut
 		return &sns.SetTopicAttributesOutput{}, nil
 	}
 	if *in.AttributeName == "Policy" {
+		if f.setPolicyErr != nil {
+			return nil, f.setPolicyErr
+		}
 		if in.AttributeValue != nil {
 			topic.policy = *in.AttributeValue
 		} else {

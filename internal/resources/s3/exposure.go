@@ -46,13 +46,15 @@ const (
 // way the bucket is reported, since requests to it are then not protected.
 // Failing to find out whether it hosts a website fails the pass: guessing
 // wrong in one direction breaks a site, in the other leaves HTTP open. The same
-// read also drops a pending-deletion deny the bucket should no longer have.
-func reconcileTransportSecurity(ctx context.Context, client s3API, bucket string, recordEvent status.EventRecorder) error {
+// read also drops a pending-deletion deny the bucket should no longer have,
+// unless pending: then the ledger still records the bucket's pending deletion,
+// and the cleanup in the same pass cancels it and lifts its deny.
+func reconcileTransportSecurity(ctx context.Context, client s3API, bucket string, pending bool, recordEvent status.EventRecorder) error {
 	website, err := hasWebsite(ctx, client, bucket)
 	if err != nil {
 		return wrapAWSError(err, "checking whether the bucket hosts a website")
 	}
-	done, err := syncDeclaredPolicy(ctx, client, bucket, !website)
+	done, err := syncDeclaredPolicy(ctx, client, bucket, !website, pending)
 	if err != nil {
 		return wrapAWSError(err, "reconciling the bucket's policy")
 	}

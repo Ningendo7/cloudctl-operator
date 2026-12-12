@@ -90,9 +90,9 @@ type policySync struct {
 // syncDeclaredPolicy makes the policy of a declared bucket carry the TLS-only
 // deny when want is true and not carry it when false, and carry no
 // pending-deletion deny, which only belongs to a bucket waiting to be
-// deleted. Every other statement is left alone, and nothing is written when
-// the policy already says what is wanted.
-func syncDeclaredPolicy(ctx context.Context, client s3API, bucket string, want bool) (policySync, error) {
+// deleted, unless keepPendingDeny. Every other statement is left alone, and
+// nothing is written when the policy already says what is wanted.
+func syncDeclaredPolicy(ctx context.Context, client s3API, bucket string, want, keepPendingDeny bool) (policySync, error) {
 	doc, err := readPolicy(ctx, client, bucket)
 	if err != nil {
 		return policySync{}, err
@@ -108,7 +108,9 @@ func syncDeclaredPolicy(ctx context.Context, client s3API, bucket string, want b
 	} else {
 		doc.Statement, done.transport = awspolicy.Remove(doc.Statement, awspolicy.InsecureTransportSid)
 	}
-	doc.Statement, done.lifted = awspolicy.Remove(doc.Statement, pendingDeletionDenySid)
+	if !keepPendingDeny {
+		doc.Statement, done.lifted = awspolicy.Remove(doc.Statement, pendingDeletionDenySid)
+	}
 	if !done.transport && !done.lifted {
 		return policySync{}, nil
 	}

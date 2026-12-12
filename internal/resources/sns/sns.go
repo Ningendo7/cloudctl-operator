@@ -109,7 +109,7 @@ func ensureTopic(
 	if !status.VerifiedSince(before, entry) {
 		return ledger, nil
 	}
-	return ledger, reconcileDeclaredPolicy(ctx, awsClient, entry.ARN, recordEvent)
+	return ledger, reconcileDeclaredPolicy(ctx, awsClient, entry.ARN, entry.PendingDeletionSince != nil, recordEvent)
 }
 
 // ensureTopicExists is ensureTopic without the policy check.
@@ -402,21 +402,18 @@ func reconcileTopicAttributes(ctx context.Context, awsClient snsAPI, topicArn st
 
 func recordVerified(ledger []depsv1alpha1.ManagedResource, ledgerName, arn string, deletionPolicy depsv1alpha1.DeletionPolicy, force bool) []depsv1alpha1.ManagedResource {
 	now := metav1.Now()
-	createdAt := now
-	if existing, existingFound := status.FindManagedResource(ledger, resourceType, ledgerName); existingFound {
-		createdAt = existing.CreatedAt
-	}
-
-	status.UpsertManagedResource(&ledger, depsv1alpha1.ManagedResource{
+	entry := depsv1alpha1.ManagedResource{
 		Type:           resourceType,
 		Name:           ledgerName,
 		ARN:            arn,
 		State:          depsv1alpha1.ManagedResourceStateVerified,
 		DeletionPolicy: deletionPolicy,
 		Force:          force,
-		CreatedAt:      createdAt,
+		CreatedAt:      now,
 		LastVerifiedAt: &now,
-	})
+	}
+	status.KeepRecorded(ledger, &entry)
+	status.UpsertManagedResource(&ledger, entry)
 	return ledger
 }
 
