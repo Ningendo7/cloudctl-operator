@@ -86,7 +86,7 @@ func ResolveConnectionInfo(ctx context.Context, awsClient rdsAPI, instanceARN st
 
 // IsConsumerAuthorized reports whether producer's declared rds resource
 // named resourceName lists namespace/name in its sharedWith - the same
-// network-authorization check EnsureSecurityGroup's ingress rule already
+// network-authorization check the security group's ingress rule already
 // applies, reused so the ConfigMap a consumer reads (host and port, never
 // credentials) only describes an instance it can actually reach.
 func IsConsumerAuthorized(producer *depsv1alpha1.AppDependencies, resourceName, namespace, name string) bool {

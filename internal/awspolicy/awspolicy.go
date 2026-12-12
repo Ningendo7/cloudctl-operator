@@ -67,7 +67,7 @@ func Upsert(statements []json.RawMessage, sid string, stmt any) ([]json.RawMessa
 		if sidOf(existing) != sid {
 			continue
 		}
-		if equivalent(existing, encoded) {
+		if Equivalent(existing, encoded) {
 			return statements, false, nil
 		}
 		out := append([]json.RawMessage{}, statements...)
@@ -99,12 +99,12 @@ func sidOf(statement json.RawMessage) string {
 	return probe.Sid
 }
 
-// equivalent compares two statements as JSON values, so key order and
-// whitespace do not count as a difference. A one-element list counts as its
-// element, which is how a stored policy may hand it back: without that, a
-// statement written with a list of one resource would look different on
-// every read and be rewritten each time.
-func equivalent(a, b json.RawMessage) bool {
+// Equivalent compares two policy documents or statements as JSON values, so
+// key order and whitespace do not count as a difference. A one-element list
+// counts as its element, which is how a stored policy may hand it back:
+// without that, a statement written with a list of one resource would look
+// different on every read and be rewritten each time.
+func Equivalent(a, b json.RawMessage) bool {
 	var x, y any
 	if json.Unmarshal(a, &x) != nil || json.Unmarshal(b, &y) != nil {
 		return false

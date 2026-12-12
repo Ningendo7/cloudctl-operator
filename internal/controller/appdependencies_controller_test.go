@@ -18,15 +18,156 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/tools/events"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	depsv1alpha1 "github.com/Ningendo7/cloudctl-operator/api/v1alpha1"
 	cloudctlaws "github.com/Ningendo7/cloudctl-operator/internal/aws"
 )
+
+func queueCR() *depsv1alpha1.AppDependencies {
+	return &depsv1alpha1.AppDependencies{
+		Namespace: "default", Name: "checkout-service", UID: "uid-1",
+		Spec: depsv1alpha1.AppDependenciesSpec{
+			SQS: &depsv1alpha1.SQSSpec{Resources: []depsv1alpha1.SQSQueueSpec{{Name: "orders"}}},
+		},
+	}
+}
+
+func failStatusPatches(r *AppDependenciesReconciler) {
+	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+		SubResourcePatch: func(context.Context, client.Client, string, client.Object, client.Patch, ...client.SubResourcePatchOption) error {
+			return errors.New("the API server is unavailable")
+		},
+	})
+}
+
+func TestReconcileDelete_AFailedStatusWriteIsReturnedWhileResourcesRemain(t *testing.T) {
+	cr := newStuckDeletionCR()
+	patchCount := 0
+	r := newCountingReconciler(t, &patchCount, cr)
+	seedOwnedNonEmptyQueue(r.AWSClients.SQS.(*fakeSQSClient), cr)
+	failStatusPatches(r)
+
+	_, err := r.reconcileDelete(context.Background(), cr)
+	if err == nil || !strings.Contains(err.Error(), "unavailable") {
+		t.Fatalf("reconcileDelete() error = %v, want the failed status write, so it is retried", err)
+	}
+	if !hasFinalizer(cr) {
+		t.Error("the finalizer must stay while resources remain")
+	}
+}
+
+func TestReconcileDelete_AFailedStatusWriteDoesNotHoldUpAFinishedDeletion(t *testing.T) {
+	cr := newStuckDeletionCR()
+	cr.Annotations = map[string]string{ForceDeleteAllAnnotation: "true"}
+	patchCount := 0
+	r := newCountingReconciler(t, &patchCount, cr)
+	seedOwnedNonEmptyQueue(r.AWSClients.SQS.(*fakeSQSClient), cr)
+	failStatusPatches(r)
+
+	if _, err := r.reconcileDelete(context.Background(), cr); err != nil {
+		t.Fatalf("reconcileDelete() error = %v, a status nobody will read must not block the finalizer", err)
+	}
+	if hasFinalizer(cr) {
+		t.Error("the finalizer should be removed once everything is gone")
+	}
+}
+
+func TestReconcileDelete_AnUnchangedStatusIsNotWritten(t *testing.T) {
+	cr := newStuckDeletionCR()
+	cr.Status = depsv1alpha1.AppDependenciesStatus{}
+	patchCount := 0
+	r := newCountingReconciler(t, &patchCount, cr)
+
+	if _, err := r.reconcileDelete(context.Background(), cr); err != nil {
+		t.Fatalf("reconcileDelete() error = %v", err)
+	}
+	if patchCount != 0 {
+		t.Errorf("a deletion pass that changed no status wrote it %d times", patchCount)
+	}
+	if hasFinalizer(cr) {
+		t.Error("with nothing to delete the finalizer should be removed")
+	}
+}
+
+// --- a CR in deletion whose resources are in another region ---
+
+func deletingCRIn(region string) *depsv1alpha1.AppDependencies {
+	cr := newStuckDeletionCR()
+	cr.Status.ManagedResources[0].ARN = "arn:aws:sqs:" + region + ":123456789012:" + stuckQueueName
+	return cr
+}
+
+func TestReconcileDelete_AnOtherRegionCRIsRefusedWithoutTheAnnotation(t *testing.T) {
+	cr := deletingCRIn("eu-west-1")
+	patchCount := 0
+	r := newCountingReconciler(t, &patchCount, cr)
+
+	result, err := r.reconcileDelete(context.Background(), cr)
+
+	if err != nil || result.RequeueAfter == 0 {
+		t.Fatalf("reconcileDelete() = %+v, %v; want a requeue and no error", result, err)
+	}
+	if !hasFinalizer(cr) {
+		t.Error("the finalizer must stay: nothing says the resources may be left behind")
+	}
+}
+
+func TestReconcileDelete_AbandonOtherRegionReleasesTheCRAndLeavesTheResources(t *testing.T) {
+	cr := deletingCRIn("eu-west-1")
+	cr.Annotations = map[string]string{AbandonOtherRegionAnnotation: "true"}
+	patchCount := 0
+	r := newCountingReconciler(t, &patchCount, cr)
+	recorder := events.NewFakeRecorder(5)
+	r.Recorder = recorder
+	fakeSQS := r.AWSClients.SQS.(*fakeSQSClient)
+	seedOwnedNonEmptyQueue(fakeSQS, cr)
+
+	result, err := r.reconcileDelete(context.Background(), cr)
+
+	if err != nil || result.RequeueAfter != 0 {
+		t.Fatalf("reconcileDelete() = %+v, %v; want it to finish", result, err)
+	}
+	if hasFinalizer(cr) {
+		t.Error("the finalizer should be released")
+	}
+	if _, stillThere := fakeSQS.queues[stuckQueueName]; !stillThere {
+		t.Error("abandoning must not touch the resources")
+	}
+	select {
+	case got := <-recorder.Events:
+		if !strings.Contains(got, "ResourcesAbandoned") || !strings.Contains(got, "arn:aws:sqs:eu-west-1:123456789012:"+stuckQueueName) {
+			t.Errorf("the event should name what is left behind, got %q", got)
+		}
+	default:
+		t.Error("no event says what was left in AWS")
+	}
+}
+
+// The annotation is only for resources the operator cannot reach. It is not a
+// way around the non-empty guard for resources it can.
+func TestReconcileDelete_AbandonOtherRegionDoesNotBypassTheGuardInTheOperatorsRegion(t *testing.T) {
+	cr := deletingCRIn("us-east-1")
+	cr.Annotations = map[string]string{AbandonOtherRegionAnnotation: "true"}
+	patchCount := 0
+	r := newCountingReconciler(t, &patchCount, cr)
+	seedOwnedNonEmptyQueue(r.AWSClients.SQS.(*fakeSQSClient), cr)
+
+	if _, err := r.reconcileDelete(context.Background(), cr); err != nil {
+		t.Fatalf("reconcileDelete() error = %v", err)
+	}
+	if !hasFinalizer(cr) {
+		t.Error("a non-empty queue in this region must still hold the deletion")
+	}
+}
 
 // newStuckDeletionCR builds a CR mid-deletion, owning one sqs resource
 // whose ledger entry is Delete-policy, force:false, and no longer declared
