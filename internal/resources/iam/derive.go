@@ -29,6 +29,7 @@ import (
 
 	depsv1alpha1 "github.com/Ningendo7/cloudctl-operator/api/v1alpha1"
 	cloudctlaws "github.com/Ningendo7/cloudctl-operator/internal/aws"
+	"github.com/Ningendo7/cloudctl-operator/internal/decisions"
 	"github.com/Ningendo7/cloudctl-operator/internal/status"
 )
 
@@ -177,6 +178,7 @@ func collectGrants(ctx context.Context, k8sClient client.Client, cr *depsv1alpha
 				// the same ledger name kms.EnsureDedicatedKey uses.
 				grants, skipped = recordOwned(grants, skipped, cr, resourceTypeKMS, cloudctlaws.DedicatedKeyLedgerName(sec.resourceType, owned.name))
 			}
+			grants = append(grants, ownedKeyGrants(cr, sec.resourceType, owned.name)...)
 		}
 		for _, ref := range sec.consumes {
 			g, reason, err := resolveConsume(ctx, k8sClient, cr, sec.resourceType, ref)
@@ -199,7 +201,66 @@ func collectGrants(ctx context.Context, k8sClient client.Client, cr *depsv1alpha
 		}
 	}
 
-	return grants, skipped, nil
+	return dropCoveredKeyGrants(grants), skipped, nil
+}
+
+// ownedKeyGrants grants the keys an owned resource is encrypted with, as the
+// ledger records them rather than as its spec reads now: a resource whose
+// encryption block was removed or changed keeps its data, and that data its
+// key. The current key gets full access, a previous one only kms:Decrypt,
+// since nothing new is encrypted with it.
+func ownedKeyGrants(cr *depsv1alpha1.AppDependencies, resourceType, name string) []grant {
+	return keyGrants(cr.Status.ManagedResources, resourceType, name, true)
+}
+
+// keyGrants turns the keys of the entry resourceType/name in ledger into
+// grants. Only the current key gets readWrite, and only when readWrite is
+// set.
+func keyGrants(ledger []depsv1alpha1.ManagedResource, resourceType, name string, readWrite bool) []grant {
+	entry, found := status.FindManagedResource(ledger, resourceType, name)
+	if !found {
+		return nil
+	}
+	current, previous := decisions.EncryptionKeys(ledger, entry)
+	var grants []grant
+	add := func(keyName string, rw bool) {
+		if key, ok := status.FindManagedResource(ledger, resourceTypeKMS, keyName); ok && key.ARN != "" {
+			grants = append(grants, grant{resourceType: resourceTypeKMS, arn: key.ARN, readWrite: rw})
+		}
+	}
+	if current != "" {
+		add(current, readWrite)
+	}
+	for _, keyName := range previous {
+		add(keyName, false)
+	}
+	return grants
+}
+
+// dropCoveredKeyGrants removes key grants another grant on the same key
+// already covers, so the same key isn't listed twice in the policy.
+func dropCoveredKeyGrants(grants []grant) []grant {
+	readWrite := map[string]bool{}
+	for _, g := range grants {
+		if g.resourceType == resourceTypeKMS && g.readWrite {
+			readWrite[g.arn] = true
+		}
+	}
+	seen := map[string]bool{}
+	return slices.DeleteFunc(grants, func(g grant) bool {
+		if g.resourceType != resourceTypeKMS {
+			return false
+		}
+		if !g.readWrite && readWrite[g.arn] {
+			return true
+		}
+		key := fmt.Sprintf("%s %t", g.arn, g.readWrite)
+		if seen[key] {
+			return true
+		}
+		seen[key] = true
+		return false
+	})
 }
 
 // declaresIAMWork reports whether the spec declares anything the CR's role
@@ -308,18 +369,52 @@ func resolveConsume(ctx context.Context, k8sClient client.Client, consumer *deps
 	}
 
 	readWrite := grantedTo.Access == depsv1alpha1.AccessLevelReadWrite
-	grants := []grant{{resourceType: resourceType, arn: entry.ARN, readWrite: readWrite, consumed: true}}
+	resource := grant{resourceType: resourceType, arn: entry.ARN, readWrite: readWrite, consumed: true}
 
 	// DynamoDB uses the key on the caller's behalf through its own grant.
-	if keyName := keyLedgerName(resourceType, ref.ResourceName, encryption); keyName != "" && resourceType != resourceTypeDynamoDB {
-		key, found := status.FindManagedResource(producer.Status.ManagedResources, resourceTypeKMS, keyName)
+	if resourceType == resourceTypeDynamoDB {
+		return []grant{resource}, "", nil
+	}
+	keys, reason, err := consumedKeyGrants(ctx, producer, entry, keyLedgerName(resourceType, ref.ResourceName, encryption), readWrite, prefix)
+	if reason != "" || err != nil {
+		return nil, reason, err
+	}
+	return append([]grant{resource}, keys...), "", nil
+}
+
+// consumedKeyGrants grants a consumer the keys the producer's entry is
+// encrypted with, as the producer's ledger records them, plus the key its
+// spec names, which the ledger may not record yet. A previous key gets only
+// kms:Decrypt. Every key entry is checked like the resource's own.
+func consumedKeyGrants(ctx context.Context, producer *depsv1alpha1.AppDependencies, entry depsv1alpha1.ManagedResource, specKey string, readWrite bool, prefix string) ([]grant, string, error) {
+	ledger := producer.Status.ManagedResources
+	current, previous := decisions.EncryptionKeys(ledger, entry)
+	type keyUse struct {
+		name      string
+		readWrite bool
+	}
+	var uses []keyUse
+	for _, name := range []string{current, specKey} {
+		if name != "" && !slices.ContainsFunc(uses, func(u keyUse) bool { return u.name == name }) {
+			uses = append(uses, keyUse{name, readWrite})
+		}
+	}
+	for _, name := range previous {
+		if !slices.ContainsFunc(uses, func(u keyUse) bool { return u.name == name }) {
+			uses = append(uses, keyUse{name, false})
+		}
+	}
+
+	grants := make([]grant, 0, len(uses))
+	for _, u := range uses {
+		key, found := status.FindManagedResource(ledger, resourceTypeKMS, u.name)
 		if !found {
 			return nil, prefix + ": its encryption key is not reconciled there yet", nil
 		}
 		if reason, err := untrusted(ctx, producer, key, prefix+"'s key"); reason != "" || err != nil {
 			return nil, reason, err
 		}
-		grants = append(grants, grant{resourceType: resourceTypeKMS, arn: key.ARN, readWrite: readWrite})
+		grants = append(grants, grant{resourceType: resourceTypeKMS, arn: key.ARN, readWrite: u.readWrite})
 	}
 	return grants, "", nil
 }

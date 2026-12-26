@@ -1023,6 +1023,13 @@ type ManagedResource struct {
 	// +optional
 	KMSKeyARN string `json:"kmsKeyARN,omitempty"`
 
+	// previousKMSKeyARNs are the keys this resource was encrypted with before
+	// its encryption block named another one. Changing the key doesn't
+	// re-encrypt data already stored, so these are kept, and the role can
+	// still decrypt with them, for as long as the resource is in the ledger.
+	// +optional
+	PreviousKMSKeyARNs []string `json:"previousKMSKeyARNs,omitempty"`
+
 	// appliedDigest is a digest of the policy document last confirmed on this
 	// resource, so it isn't read back before the trust window expires.
 	// +optional

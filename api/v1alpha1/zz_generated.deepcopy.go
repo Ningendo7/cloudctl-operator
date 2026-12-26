@@ -375,6 +375,11 @@ func (in *ManagedResource) DeepCopyInto(out *ManagedResource) {
 		in, out := &in.ObservedStatusSince, &out.ObservedStatusSince
 		*out = (*in).DeepCopy()
 	}
+	if in.PreviousKMSKeyARNs != nil {
+		in, out := &in.PreviousKMSKeyARNs, &out.PreviousKMSKeyARNs
+		*out = make([]string, len(*in))
+		copy(*out, *in)
+	}
 	if in.LifecycleRuleIDs != nil {
 		in, out := &in.LifecycleRuleIDs, &out.LifecycleRuleIDs
 		*out = make([]string, len(*in))

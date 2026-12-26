@@ -1057,6 +1057,7 @@ func TestPinsAKey(t *testing.T) {
 		{"a key stamped on the entry", nil, depsv1alpha1.ManagedResource{Type: "sqs", Name: "orders", KMSKeyARN: "arn:aws:kms:us-east-1:123456789012:key/k"}, true},
 		{"an older entry whose dedicated key is in the ledger", []depsv1alpha1.ManagedResource{dedicated}, depsv1alpha1.ManagedResource{Type: "sqs", Name: "orders"}, true},
 		{"a derived queue, through its parent's dedicated key", []depsv1alpha1.ManagedResource{dedicated}, depsv1alpha1.ManagedResource{Type: "sqs", Name: "orders#dlq"}, true},
+		{"a key the entry used before", nil, depsv1alpha1.ManagedResource{Type: "sqs", Name: "orders", PreviousKMSKeyARNs: []string{"arn:aws:kms:us-east-1:123456789012:key/k"}}, true},
 		{"an unencrypted resource", nil, depsv1alpha1.ManagedResource{Type: "sqs", Name: "orders"}, false},
 		{"another type's dedicated key does not count", []depsv1alpha1.ManagedResource{dedicated}, depsv1alpha1.ManagedResource{Type: "s3", Name: "orders"}, false},
 	}

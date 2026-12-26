@@ -142,3 +142,51 @@ func TestStampClearsHeldByWhenNothingHoldsTheKeyAnyMore(t *testing.T) {
 		t.Errorf("heldBy = %v, want it cleared", ledger[0].HeldBy)
 	}
 }
+
+func TestKeyHoldersCountsTheKeysAResourceUsedBefore(t *testing.T) {
+	const oldARN, newARN = "arn:aws:kms:us-east-1:123456789012:key/old", "arn:aws:kms:us-east-1:123456789012:key/new"
+	ledger := []depsv1alpha1.ManagedResource{
+		{Type: "kms", Name: "old", ARN: oldARN},
+		{Type: "kms", Name: "new", ARN: newARN},
+		{Type: typeS3, Name: "uploads", DeletionPolicy: depsv1alpha1.DeletionPolicyRetain, KMSKeyARN: newARN, PreviousKMSKeyARNs: []string{oldARN}},
+	}
+
+	got := KeyHolders(ledger)
+
+	for _, name := range []string{"old", "new"} {
+		if h := got[name]; len(h) != 1 || h[0].Name != "uploads" || !h[0].Retained {
+			t.Errorf("key %q holders = %+v, want the retained bucket", name, h)
+		}
+	}
+}
+
+func TestEncryptionKeys(t *testing.T) {
+	const oldARN, newARN = "arn:aws:kms:us-east-1:123456789012:key/old", "arn:aws:kms:us-east-1:123456789012:key/new"
+	dedicated := cloudctlaws.DedicatedKeyLedgerName(typeSQS, "orders")
+	ledger := []depsv1alpha1.ManagedResource{
+		{Type: "kms", Name: dedicated, ARN: oldARN},
+		{Type: "kms", Name: "new", ARN: newARN},
+	}
+	tests := []struct {
+		name         string
+		entry        depsv1alpha1.ManagedResource
+		wantCurrent  string
+		wantPrevious []string
+	}{
+		{"recorded key", depsv1alpha1.ManagedResource{Type: typeSQS, Name: "orders", KMSKeyARN: newARN}, "new", nil},
+		{"entry from before the field falls back to its dedicated key", depsv1alpha1.ManagedResource{Type: typeSQS, Name: "orders"}, dedicated, nil},
+		{"a DLQ falls back to its queue's key", depsv1alpha1.ManagedResource{Type: typeSQS, Name: "orders#dlq"}, dedicated, nil},
+		{"previous keys, without the current one or a key that is gone",
+			depsv1alpha1.ManagedResource{Type: typeSQS, Name: "orders", KMSKeyARN: newARN, PreviousKMSKeyARNs: []string{oldARN, newARN, "arn:gone"}},
+			"new", []string{dedicated}},
+		{"no key", depsv1alpha1.ManagedResource{Type: typeSNS, Name: "events"}, "", nil},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			current, previous := EncryptionKeys(ledger, tc.entry)
+			if current != tc.wantCurrent || !slices.Equal(previous, tc.wantPrevious) {
+				t.Errorf("EncryptionKeys() = %q, %v, want %q, %v", current, previous, tc.wantCurrent, tc.wantPrevious)
+			}
+		})
+	}
+}

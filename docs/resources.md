@@ -292,6 +292,12 @@ finalizer until that data is gone, and a key protecting retained data is
 kept and relinquished with it (a `KeyRetainedForData` warning says so when
 the key's own policy was `Delete`).
 
+Changing a resource's `encryption` block re-encrypts nothing already stored.
+Removing the block leaves the resource encrypted with its key, and the role,
+consumers and the key's SNS and CloudWatch statements keep it. A key the
+resource used before a switch is listed in `previousKMSKeyARNs`, kept, and
+left to the role for `kms:Decrypt` only, until the resource leaves the ledger.
+
 The CR's IAM role gets `kms:Decrypt` and `kms:GenerateDataKey` on every key
 the CR declares or provisions.
 

@@ -27,7 +27,6 @@ import (
 
 	depsv1alpha1 "github.com/Ningendo7/cloudctl-operator/api/v1alpha1"
 	cloudctlaws "github.com/Ningendo7/cloudctl-operator/internal/aws"
-	"github.com/Ningendo7/cloudctl-operator/internal/status"
 )
 
 // Ledger entry types this package needs to tell apart.
@@ -72,39 +71,81 @@ type Holder struct {
 	Retained bool
 }
 
-// KeyHolders returns, for each KMS entry by name, the entries that need it.
-// The key is found through the KMSKeyARN recorded on the entry. Entries
-// recorded before that field existed fall back to the dedicated key derived
-// from the entry's own type and name, which covers encryption.enabled.
+// KeyHolders returns, for each KMS entry by name, the entries that need it:
+// the ones encrypted with it now, and the ones that were before switching to
+// another key. See EncryptionKeys.
 func KeyHolders(ledger []depsv1alpha1.ManagedResource) map[string][]Holder {
-	byARN := map[string]string{}
-	for _, e := range ledger {
-		if e.Type == TypeKMS {
-			byARN[e.ARN] = e.Name
-		}
-	}
+	keys := newKeyIndex(ledger)
 	holders := map[string][]Holder{}
 	for _, e := range ledger {
 		if e.Type == TypeKMS || e.Type == TypeIAM {
 			continue
 		}
 		holder := Holder{Type: e.Type, Name: e.Name, Retained: e.DeletionPolicy != depsv1alpha1.DeletionPolicyDelete}
-		if name, ok := byARN[e.KMSKeyARN]; ok && e.KMSKeyARN != "" {
+		current, previous := keys.encryptionKeys(e)
+		if current != "" {
+			holders[current] = append(holders[current], holder)
+		}
+		for _, name := range previous {
 			holders[name] = append(holders[name], holder)
-			continue
-		}
-		ownerType, resourceName := e.Type, e.Name
-		if ownerType == cloudctlaws.ResourceTypeRDSSnapshot {
-			ownerType = TypeRDS
-		}
-		if base, _, derived := strings.Cut(resourceName, "#"); derived {
-			resourceName = base
-		}
-		if dedicated := cloudctlaws.DedicatedKeyLedgerName(ownerType, resourceName); status.HasManagedResource(ledger, TypeKMS, dedicated) {
-			holders[dedicated] = append(holders[dedicated], holder)
 		}
 	}
 	return holders
+}
+
+// EncryptionKeys returns the ledger names of the KMS keys e's data is
+// encrypted with: current, the one it uses now ("" when none is known), and
+// previous, the ones it used before its encryption named another key. The
+// current key is found through the KMSKeyARN recorded on the entry. Entries
+// recorded before that field existed fall back to the dedicated key derived
+// from the entry's own type and name, which covers encryption.enabled. A key
+// that is no longer in the ledger is left out.
+func EncryptionKeys(ledger []depsv1alpha1.ManagedResource, e depsv1alpha1.ManagedResource) (current string, previous []string) {
+	return newKeyIndex(ledger).encryptionKeys(e)
+}
+
+// keyIndex finds KMS entries by ARN and by name.
+type keyIndex struct {
+	byARN  map[string]string
+	byName map[string]bool
+}
+
+func newKeyIndex(ledger []depsv1alpha1.ManagedResource) keyIndex {
+	idx := keyIndex{byARN: map[string]string{}, byName: map[string]bool{}}
+	for _, e := range ledger {
+		if e.Type == TypeKMS {
+			idx.byARN[e.ARN] = e.Name
+			idx.byName[e.Name] = true
+		}
+	}
+	return idx
+}
+
+func (idx keyIndex) encryptionKeys(e depsv1alpha1.ManagedResource) (current string, previous []string) {
+	current = idx.currentKey(e)
+	for _, arn := range e.PreviousKMSKeyARNs {
+		if name, ok := idx.byARN[arn]; ok && arn != "" && name != current && !slices.Contains(previous, name) {
+			previous = append(previous, name)
+		}
+	}
+	return current, previous
+}
+
+func (idx keyIndex) currentKey(e depsv1alpha1.ManagedResource) string {
+	if name, ok := idx.byARN[e.KMSKeyARN]; ok && e.KMSKeyARN != "" {
+		return name
+	}
+	ownerType, resourceName := e.Type, e.Name
+	if ownerType == cloudctlaws.ResourceTypeRDSSnapshot {
+		ownerType = TypeRDS
+	}
+	if base, _, derived := strings.Cut(resourceName, "#"); derived {
+		resourceName = base
+	}
+	if dedicated := cloudctlaws.DedicatedKeyLedgerName(ownerType, resourceName); idx.byName[dedicated] {
+		return dedicated
+	}
+	return ""
 }
 
 // Stamp sets onDelete on every entry and heldBy on every KMS entry, in place.

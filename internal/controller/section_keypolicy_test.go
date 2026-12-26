@@ -102,6 +102,25 @@ func TestKeyServiceGrants_ASubscribedTopicIsGrantedToTheQueuesKey(t *testing.T) 
 	}
 }
 
+// A queue whose encryption block was removed is still encrypted with its key,
+// and SNS still has to use that key to deliver into it.
+func TestKeyServiceGrants_AQueueWhoseEncryptionWasRemovedKeepsItsTopicsOnItsKey(t *testing.T) {
+	k8s := keyPolicyScheme(t, platformCR(shopGrant))
+	cr := checkoutCR(eventsFromShop)
+	cr.Spec.SQS.Resources[0].Encryption = nil
+	cr.Status.ManagedResources = append(cr.Status.ManagedResources,
+		depsv1alpha1.ManagedResource{Type: "sqs", Name: "inbox", KMSKeyARN: checkoutKeyARN})
+
+	grants, err := keyServiceGrants(context.Background(), k8s, cr, "us-east-1", "123456789012")
+
+	if err != nil {
+		t.Fatalf("keyServiceGrants() error = %v", err)
+	}
+	if got := grants[checkoutKeyARN].SNSTopicARNs; len(got) != 1 || got[0] != eventsTopicARN {
+		t.Errorf("SNS grants for the queue's key = %v, want exactly %s", got, eventsTopicARN)
+	}
+}
+
 func TestKeyServiceGrants_ATopicThatIsNotAuthorizedOrNotThereYetGrantsNothing(t *testing.T) {
 	for name, k8s := range map[string]client.Client{
 		"the owner never shared it": keyPolicyScheme(t, platformCR(nil)),

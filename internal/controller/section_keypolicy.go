@@ -26,6 +26,7 @@ import (
 
 	depsv1alpha1 "github.com/Ningendo7/cloudctl-operator/api/v1alpha1"
 	cloudctlaws "github.com/Ningendo7/cloudctl-operator/internal/aws"
+	"github.com/Ningendo7/cloudctl-operator/internal/decisions"
 	"github.com/Ningendo7/cloudctl-operator/internal/resources/alarms"
 	"github.com/Ningendo7/cloudctl-operator/internal/resources/iam"
 	"github.com/Ningendo7/cloudctl-operator/internal/resources/kms"
@@ -119,28 +120,52 @@ func verifiedThisPass(original *depsv1alpha1.AppDependencies, key depsv1alpha1.M
 func keyServiceGrants(ctx context.Context, k8sClient client.Client, cr *depsv1alpha1.AppDependencies, region, accountID string) (map[string]kms.ServiceGrants, error) {
 	grants := map[string]kms.ServiceGrants{}
 	for _, res := range encryptedResources(cr) {
-		key, ok := status.FindManagedResource(cr.Status.ManagedResources, resourceTypeKMS, kmsKeyLedgerName(res))
-		if !ok || key.ARN == "" {
-			continue
-		}
-		g := grants[key.ARN]
+		var topics, alarmARNs []string
+		var err error
 		switch res.resourceType {
 		case resourceTypeSQS:
-			topics, err := queueSourceTopics(ctx, k8sClient, cr, res.name)
-			if err != nil {
-				return nil, err
-			}
-			g.SNSTopicARNs = append(g.SNSTopicARNs, topics...)
+			topics, err = queueSourceTopics(ctx, k8sClient, cr, res.name)
 		case resourceTypeSNS:
-			alarmARNs, err := topicPublishingAlarms(ctx, k8sClient, cr, res.name, region, accountID)
-			if err != nil {
-				return nil, err
-			}
-			g.AlarmARNs = append(g.AlarmARNs, alarmARNs...)
+			alarmARNs, err = topicPublishingAlarms(ctx, k8sClient, cr, res.name, region, accountID)
+		default:
+			continue
 		}
-		grants[key.ARN] = g
+		if err != nil {
+			return nil, err
+		}
+		for _, keyARN := range resourceKeyARNs(cr, res) {
+			g := grants[keyARN]
+			g.SNSTopicARNs = append(g.SNSTopicARNs, topics...)
+			g.AlarmARNs = append(g.AlarmARNs, alarmARNs...)
+			grants[keyARN] = g
+		}
 	}
 	return grants, nil
+}
+
+// resourceKeyARNs returns the keys a declared resource encrypts new data
+// with: the one its ledger entry records, which is still in use after its
+// encryption block is removed, and the one its spec names, which the ledger
+// may not record yet. Keys it used before a switch are left out: AWS services
+// only encrypt new messages, with the current key.
+func resourceKeyARNs(cr *depsv1alpha1.AppDependencies, res encryptedResource) []string {
+	ledger := cr.Status.ManagedResources
+	var names []string
+	if entry, found := status.FindManagedResource(ledger, res.resourceType, res.name); found {
+		if current, _ := decisions.EncryptionKeys(ledger, entry); current != "" {
+			names = append(names, current)
+		}
+	}
+	if spec := kmsKeyLedgerName(res); spec != "" && !slices.Contains(names, spec) {
+		names = append(names, spec)
+	}
+	arns := make([]string, 0, len(names))
+	for _, name := range names {
+		if key, ok := status.FindManagedResource(ledger, resourceTypeKMS, name); ok && key.ARN != "" {
+			arns = append(arns, key.ARN)
+		}
+	}
+	return arns
 }
 
 // queueSourceTopics returns the topics a queue subscribes to that are

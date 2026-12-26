@@ -117,7 +117,9 @@ func kmsKeyLedgerName(r encryptedResource) string {
 // recordKMSKeyARNs stamps each declared resource's ledger entry with the ARN
 // of the key it is encrypted with. Once the resource leaves spec, this is
 // the only record of which key its data needs. An SQS dead-letter queue
-// uses its main queue's key.
+// uses its main queue's key. A resource moved to another key keeps the old
+// one in PreviousKMSKeyARNs, since what it already stores is still
+// encrypted with it.
 func recordKMSKeyARNs(cr *depsv1alpha1.AppDependencies) {
 	ledger := cr.Status.ManagedResources
 	for _, r := range encryptedResources(cr) {
@@ -135,12 +137,37 @@ func recordKMSKeyARNs(cr *depsv1alpha1.AppDependencies) {
 		}
 		for _, name := range names {
 			if entry, found := status.FindManagedResource(ledger, r.resourceType, name); found && entry.KMSKeyARN != key.ARN {
-				entry.KMSKeyARN = key.ARN
-				status.UpsertManagedResource(&ledger, entry)
+				status.UpsertManagedResource(&ledger, switchedKey(ledger, entry, key.ARN))
 			}
 		}
 	}
 	cr.Status.ManagedResources = ledger
+}
+
+// switchedKey returns entry stamped with keyARN, its earlier key moved to
+// PreviousKMSKeyARNs. An entry recorded before KMSKeyARN existed has its
+// earlier key found the way decisions.EncryptionKeys finds it.
+func switchedKey(ledger []depsv1alpha1.ManagedResource, entry depsv1alpha1.ManagedResource, keyARN string) depsv1alpha1.ManagedResource {
+	oldARN := entry.KMSKeyARN
+	if oldARN == "" {
+		if name, _ := decisions.EncryptionKeys(ledger, entry); name != "" {
+			if old, ok := status.FindManagedResource(ledger, resourceTypeKMS, name); ok {
+				oldARN = old.ARN
+			}
+		}
+	}
+	previous := slices.DeleteFunc(slices.Clone(entry.PreviousKMSKeyARNs), func(arn string) bool { return arn == keyARN })
+	if oldARN != "" && oldARN != keyARN && !slices.Contains(previous, oldARN) {
+		previous = append(previous, oldARN)
+	}
+	entry.KMSKeyARN = keyARN
+	// An empty, non-nil list tells UpsertManagedResource that the last
+	// previous key was taken off, not left unset.
+	if previous == nil {
+		previous = []string{}
+	}
+	entry.PreviousKMSKeyARNs = previous
+	return entry
 }
 
 // kmsKeysInUse returns every key of this CR that data still depends on:

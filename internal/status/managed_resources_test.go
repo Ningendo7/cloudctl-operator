@@ -187,6 +187,18 @@ func TestUpsertManagedResource_KeepsTheRecordedKMSKeyARN(t *testing.T) {
 	}
 }
 
+func TestUpsertManagedResource_KeepsThePreviousKeysUnlessGivenNew(t *testing.T) {
+	ledger := []depsv1alpha1.ManagedResource{{Type: "sqs", Name: "orders", PreviousKMSKeyARNs: []string{"arn:key-a"}}}
+	UpsertManagedResource(&ledger, depsv1alpha1.ManagedResource{Type: "sqs", Name: "orders", State: depsv1alpha1.ManagedResourceStateVerified})
+	if len(ledger[0].PreviousKMSKeyARNs) != 1 || ledger[0].PreviousKMSKeyARNs[0] != "arn:key-a" {
+		t.Errorf("rebuilt entry lost its previous keys: %+v", ledger[0])
+	}
+	UpsertManagedResource(&ledger, depsv1alpha1.ManagedResource{Type: "sqs", Name: "orders", PreviousKMSKeyARNs: []string{}})
+	if len(ledger[0].PreviousKMSKeyARNs) != 0 {
+		t.Errorf("an explicit empty list should clear the previous keys: %+v", ledger[0])
+	}
+}
+
 func TestNeedsRelinquishedRecheck(t *testing.T) {
 	at := func(age time.Duration) *metav1.Time {
 		ts := metav1.NewTime(time.Now().Add(-age))
