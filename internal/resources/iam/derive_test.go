@@ -832,3 +832,125 @@ func TestBuildPolicyDocument_S3ReadWriteCanAbortItsMultipartUploads(t *testing.T
 		t.Error("a read-only grant must not allow AbortMultipartUpload")
 	}
 }
+
+func kmsGrants(grants []grant) map[string]grant {
+	keys := map[string]grant{}
+	for _, g := range grants {
+		if g.resourceType == "kms" {
+			if _, dup := keys[g.arn]; dup {
+				panic("key granted twice: " + g.arn)
+			}
+			keys[g.arn] = g
+		}
+	}
+	return keys
+}
+
+const (
+	ownedQueueARN = "arn:aws:sqs:us-east-1:123456789012:default-checkout-service-orders"
+	oldKeyARN     = "arn:aws:kms:us-east-1:123456789012:key/old"
+	newKeyARN     = "arn:aws:kms:us-east-1:123456789012:key/new"
+)
+
+// Removing the encryption block leaves the queue encrypted with its key, so
+// the role has to keep using it.
+func TestCollectGrants_OwnedResourceWhoseEncryptionWasRemovedKeepsItsKey(t *testing.T) {
+	cr := &depsv1alpha1.AppDependencies{
+		Namespace: "default", Name: "checkout-service",
+		Spec: depsv1alpha1.AppDependenciesSpec{
+			SQS: &depsv1alpha1.SQSSpec{Resources: []depsv1alpha1.SQSQueueSpec{{Name: "orders"}}},
+		},
+		Status: depsv1alpha1.AppDependenciesStatus{ManagedResources: []depsv1alpha1.ManagedResource{
+			{Type: "sqs", Name: "orders", ARN: ownedQueueARN, KMSKeyARN: oldKeyARN},
+			{Type: "kms", Name: cloudctlaws.DedicatedKeyLedgerName("sqs", "orders"), ARN: oldKeyARN},
+		}},
+	}
+
+	grants, _, _ := collectGrants(context.Background(), newFakeK8sClient(), cr)
+
+	if key, ok := kmsGrants(grants)[oldKeyARN]; !ok || !key.readWrite {
+		t.Errorf("expected a read-write grant on the key the queue is still encrypted with, got %+v", grants)
+	}
+}
+
+// After a switch the old key only decrypts what was stored before it.
+func TestCollectGrants_OwnedResourceMovedToAnotherKeyCanStillDecryptWithTheOldOne(t *testing.T) {
+	cr := &depsv1alpha1.AppDependencies{
+		Namespace: "default", Name: "checkout-service",
+		Spec: depsv1alpha1.AppDependenciesSpec{
+			KMS: &depsv1alpha1.KMSSpec{Resources: []depsv1alpha1.KMSKeySpec{{Name: "shared"}}},
+			SQS: &depsv1alpha1.SQSSpec{Resources: []depsv1alpha1.SQSQueueSpec{
+				{Name: "orders", Encryption: &depsv1alpha1.EncryptionSpec{KMSKeyRef: "shared"}},
+			}},
+		},
+		Status: depsv1alpha1.AppDependenciesStatus{ManagedResources: []depsv1alpha1.ManagedResource{
+			{Type: "sqs", Name: "orders", ARN: ownedQueueARN, KMSKeyARN: newKeyARN, PreviousKMSKeyARNs: []string{oldKeyARN}},
+			{Type: "kms", Name: "shared", ARN: newKeyARN},
+			{Type: "kms", Name: cloudctlaws.DedicatedKeyLedgerName("sqs", "orders"), ARN: oldKeyARN},
+		}},
+	}
+
+	grants, _, _ := collectGrants(context.Background(), newFakeK8sClient(), cr)
+
+	keys := kmsGrants(grants)
+	if g, ok := keys[newKeyARN]; !ok || !g.readWrite {
+		t.Errorf("expected a read-write grant on the current key, got %+v", keys)
+	}
+	if g, ok := keys[oldKeyARN]; !ok || g.readWrite {
+		t.Errorf("expected a decrypt-only grant on the old key, got %+v", keys)
+	}
+}
+
+// A consumer keeps the key of a queue whose encryption block was removed,
+// since its messages are still encrypted with it.
+func TestCollectGrants_ConsumedResourceWhoseEncryptionWasRemovedKeepsItsKey(t *testing.T) {
+	keyName := cloudctlaws.DedicatedKeyLedgerName("sqs", "orders")
+	producer := encryptedProducer(nil, keyName, true)
+	producer.Status.ManagedResources[0].KMSKeyARN = consumedKeyARN
+
+	grants, skipped, _ := collectGrants(context.Background(), newFakeK8sClient(producer), ordersConsumer())
+
+	if len(skipped) != 0 {
+		t.Fatalf("expected no skipped entries, got %v", skipped)
+	}
+	if key, ok := kmsGrants(grants)[consumedKeyARN]; !ok || !key.readWrite {
+		t.Errorf("expected a read-write grant on %s, got %+v", consumedKeyARN, grants)
+	}
+}
+
+func TestCollectGrants_ConsumedResourceMovedToAnotherKeyGrantsTheOldOneForDecryptOnly(t *testing.T) {
+	producer := encryptedProducer(&depsv1alpha1.EncryptionSpec{KMSKeyRef: "shared"}, "shared", true)
+	producer.Status.ManagedResources[0].KMSKeyARN = consumedKeyARN
+	producer.Status.ManagedResources[0].PreviousKMSKeyARNs = []string{oldKeyARN}
+	producer.Status.ManagedResources = append(producer.Status.ManagedResources,
+		depsv1alpha1.ManagedResource{Type: "kms", Name: cloudctlaws.DedicatedKeyLedgerName("sqs", "orders"), ARN: oldKeyARN})
+
+	grants, _, _ := collectGrants(context.Background(), newFakeK8sClient(producer), ordersConsumer())
+
+	keys := kmsGrants(grants)
+	if g, ok := keys[consumedKeyARN]; !ok || !g.readWrite {
+		t.Errorf("expected the shared read-write access on the current key, got %+v", keys)
+	}
+	if g, ok := keys[oldKeyARN]; !ok || g.readWrite {
+		t.Errorf("expected a decrypt-only grant on the old key, got %+v", keys)
+	}
+}
+
+func TestDropCoveredKeyGrants_ListsEachKeyOnceWithTheWiderAccess(t *testing.T) {
+	grants := dropCoveredKeyGrants([]grant{
+		{resourceType: "kms", arn: oldKeyARN},
+		{resourceType: "sqs", arn: ownedQueueARN, readWrite: true},
+		{resourceType: "kms", arn: oldKeyARN, readWrite: true},
+		{resourceType: "kms", arn: newKeyARN},
+		{resourceType: "kms", arn: newKeyARN},
+	})
+
+	want := []grant{
+		{resourceType: "sqs", arn: ownedQueueARN, readWrite: true},
+		{resourceType: "kms", arn: oldKeyARN, readWrite: true},
+		{resourceType: "kms", arn: newKeyARN},
+	}
+	if !slices.Equal(grants, want) {
+		t.Errorf("dropCoveredKeyGrants() = %+v, want %+v", grants, want)
+	}
+}

@@ -340,3 +340,72 @@ func TestFinalize_KeyOfDrainingDataBlocksDeletion(t *testing.T) {
 		t.Error("the key must not be scheduled while the table encrypted with it still exists")
 	}
 }
+
+// uploadsBucket declares an S3 bucket with encryption and bucket as its ledger
+// entry, next to its dedicated key arn:key-a and the shared key arn:key-b.
+func uploadsBucket(encryption *depsv1alpha1.EncryptionSpec, bucket depsv1alpha1.ManagedResource) *depsv1alpha1.AppDependencies {
+	return &depsv1alpha1.AppDependencies{
+		Spec: depsv1alpha1.AppDependenciesSpec{
+			KMS: &depsv1alpha1.KMSSpec{Resources: []depsv1alpha1.KMSKeySpec{{Name: "shared"}}},
+			S3:  &depsv1alpha1.S3Spec{Resources: []depsv1alpha1.S3BucketSpec{{Name: "uploads", Encryption: encryption}}},
+		},
+		Status: depsv1alpha1.AppDependenciesStatus{ManagedResources: []depsv1alpha1.ManagedResource{
+			kmsEntry("s3#uploads#key", "arn:key-a", depsv1alpha1.DeletionPolicyDelete),
+			kmsEntry("shared", "arn:key-b", depsv1alpha1.DeletionPolicyDelete),
+			bucket,
+		}},
+	}
+}
+
+// Objects written before a bucket moves to another key are still encrypted
+// with the old one, so that key must not be scheduled for deletion.
+func TestRecordKMSKeyARNs_AResourceMovedToAnotherKeyKeepsTheOldOneInUse(t *testing.T) {
+	cr := uploadsBucket(&depsv1alpha1.EncryptionSpec{KMSKeyRef: "shared"},
+		depsv1alpha1.ManagedResource{Type: "s3", Name: "uploads", DeletionPolicy: depsv1alpha1.DeletionPolicyDelete, KMSKeyARN: "arn:key-a"})
+
+	recordKMSKeyARNs(cr)
+
+	entry, _ := status.FindManagedResource(cr.Status.ManagedResources, "s3", "uploads")
+	if entry.KMSKeyARN != "arn:key-b" || !slices.Equal(entry.PreviousKMSKeyARNs, []string{"arn:key-a"}) {
+		t.Errorf("entry = kmsKeyARN %q, previous %v; want arn:key-b, [arn:key-a]", entry.KMSKeyARN, entry.PreviousKMSKeyARNs)
+	}
+	if _, ok := kmsKeysInUse(cr, true)["s3#uploads#key"]; !ok {
+		t.Errorf("the old key is not in use, so kms.Cleanup would schedule its deletion: %v", kmsKeysInUse(cr, true))
+	}
+}
+
+func TestRecordKMSKeyARNs_MovingBackToAKeyTakesItOffThePreviousOnes(t *testing.T) {
+	cr := uploadsBucket(&depsv1alpha1.EncryptionSpec{Enabled: true}, depsv1alpha1.ManagedResource{
+		Type: "s3", Name: "uploads", KMSKeyARN: "arn:key-b", PreviousKMSKeyARNs: []string{"arn:key-a"},
+	})
+
+	recordKMSKeyARNs(cr)
+
+	entry, _ := status.FindManagedResource(cr.Status.ManagedResources, "s3", "uploads")
+	if entry.KMSKeyARN != "arn:key-a" || !slices.Equal(entry.PreviousKMSKeyARNs, []string{"arn:key-b"}) {
+		t.Errorf("entry = kmsKeyARN %q, previous %v; want arn:key-a, [arn:key-b]", entry.KMSKeyARN, entry.PreviousKMSKeyARNs)
+	}
+}
+
+// An entry recorded before kmsKeyARN existed used its dedicated key.
+func TestRecordKMSKeyARNs_AnOlderEntryMovedToAnotherKeyKeepsItsDedicatedKey(t *testing.T) {
+	cr := uploadsBucket(&depsv1alpha1.EncryptionSpec{KMSKeyRef: "shared"}, depsv1alpha1.ManagedResource{Type: "s3", Name: "uploads"})
+
+	recordKMSKeyARNs(cr)
+
+	entry, _ := status.FindManagedResource(cr.Status.ManagedResources, "s3", "uploads")
+	if !slices.Equal(entry.PreviousKMSKeyARNs, []string{"arn:key-a"}) {
+		t.Errorf("previous keys = %v, want [arn:key-a]", entry.PreviousKMSKeyARNs)
+	}
+}
+
+func TestRecordKMSKeyARNs_RemovingEncryptionKeepsTheKeyTheResourceStillUses(t *testing.T) {
+	cr := uploadsBucket(nil, depsv1alpha1.ManagedResource{Type: "s3", Name: "uploads", KMSKeyARN: "arn:key-a"})
+
+	recordKMSKeyARNs(cr)
+
+	entry, _ := status.FindManagedResource(cr.Status.ManagedResources, "s3", "uploads")
+	if entry.KMSKeyARN != "arn:key-a" || len(entry.PreviousKMSKeyARNs) != 0 {
+		t.Errorf("entry = kmsKeyARN %q, previous %v; want arn:key-a and none", entry.KMSKeyARN, entry.PreviousKMSKeyARNs)
+	}
+}

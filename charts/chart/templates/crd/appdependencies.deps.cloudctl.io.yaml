@@ -1514,6 +1514,15 @@ spec:
                         Cleared if the resource is re-added to spec.
                       format: date-time
                       type: string
+                    previousKMSKeyARNs:
+                      description: |-
+                        previousKMSKeyARNs are the keys this resource was encrypted with before
+                        its encryption block named another one. Changing the key doesn't
+                        re-encrypt data already stored, so these are kept, and the role can
+                        still decrypt with them, for as long as the resource is in the ledger.
+                      items:
+                        type: string
+                      type: array
                     state:
                       description: state of the ownership ledger entry's trust window.
                       enum:

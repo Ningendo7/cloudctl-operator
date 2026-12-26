@@ -70,9 +70,10 @@ func HasManagedResource(resources []depsv1alpha1.ManagedResource, resourceType, 
 }
 
 // UpsertManagedResource inserts or updates a ledger entry, matched by
-// type+name. An update that doesn't set KMSKeyARN keeps the one already
-// recorded: the resource packages rebuild entries from scratch, and losing
-// it would let the key be deleted while the data it encrypts still exists.
+// type+name. An update that doesn't set KMSKeyARN or PreviousKMSKeyARNs keeps
+// what is already recorded: the resource packages rebuild entries from
+// scratch, and losing them would let a key be deleted while data it encrypts
+// still exists.
 // OnDelete and HeldBy are kept the same way, since they are stamped once at
 // the end of a pass and a rebuilt entry would otherwise change status twice.
 func UpsertManagedResource(resources *[]depsv1alpha1.ManagedResource, entry depsv1alpha1.ManagedResource) {
@@ -80,6 +81,9 @@ func UpsertManagedResource(resources *[]depsv1alpha1.ManagedResource, entry deps
 		if (*resources)[i].Type == entry.Type && (*resources)[i].Name == entry.Name {
 			if entry.KMSKeyARN == "" {
 				entry.KMSKeyARN = (*resources)[i].KMSKeyARN
+			}
+			if entry.PreviousKMSKeyARNs == nil {
+				entry.PreviousKMSKeyARNs = (*resources)[i].PreviousKMSKeyARNs
 			}
 			if entry.OnDelete == "" {
 				entry.OnDelete = (*resources)[i].OnDelete

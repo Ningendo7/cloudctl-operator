@@ -109,9 +109,10 @@ func DedicatedKeyLedgerName(ownerType, resourceName string) string {
 }
 
 // PinsAKey reports whether an entry needs a KMS key kept: the key stamped on
-// it, or for older entries the dedicated key derived from its type and name.
+// it or one it used before, or for older entries the dedicated key derived
+// from its type and name.
 func PinsAKey(ledger []depsv1alpha1.ManagedResource, ownerType string, entry depsv1alpha1.ManagedResource) bool {
-	if entry.KMSKeyARN != "" {
+	if entry.KMSKeyARN != "" || len(entry.PreviousKMSKeyARNs) > 0 {
 		return true
 	}
 	name := entry.Name
