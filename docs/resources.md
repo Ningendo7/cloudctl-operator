@@ -215,7 +215,7 @@ spec:
 
 **Pod security groups.** Security Groups for Pods replaces a consumer pod's groups with the database group, which admits nothing, so list the groups the pods still need, normally the EKS cluster security group: `manager.podBaseSecurityGroupIds` in the chart (the manager's `--pod-base-security-group-ids` flag). Without it the pods can stop receiving Service, load balancer and probe traffic, and the operator warns with `PodBaseSecurityGroupsUnset`. It is one list for the whole cluster, and the VPC CNI must run in its default enforcing mode.
 
-Removing `rds.consumes` or deleting the consumer releases its group in order; `RDSReady` shows `WaitingForRuleRelease` until AWS lets it go. An instance's security group is deleted once the instance itself is gone.
+Removing `rds.consumes` or deleting the consumer releases its group in order; `RDSReady` shows `WaitingForRuleRelease` until AWS lets it go. An instance removed from spec, or whose CR is deleted, lets no consumer in, whatever its `deletionPolicy`. Its security group is deleted once the instance itself is gone.
 
 **Adopting an existing instance.** With `adopt: true`, an untagged instance at the expected name is adopted only if the spec describes it. Adoption never changes an instance, so it is refused with an `AdoptionConflict` reason, and before anything is created, tagged or modified, when the instance differs on any of:
 

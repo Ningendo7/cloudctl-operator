@@ -242,7 +242,7 @@ func addRDSConnections(ctx context.Context, k8sClient client.Client, rdsClient c
 // ResolveConnectionInfo's ok is false) is skipped silently, same as every
 // other resource type's own forward-reference tolerance.
 func addOwnedRDS(ctx context.Context, rdsClient cloudctlaws.RDSClient, data *rds.KeyedData, cr *depsv1alpha1.AppDependencies, resourceName string) error {
-	entry, entryFound := status.FindManagedResource(cr.Status.ManagedResources, resourceTypeRDS, resourceName)
+	entry, entryFound := status.FindHeldResource(cr.Status.ManagedResources, resourceTypeRDS, resourceName)
 	if !entryFound {
 		return nil
 	}
@@ -276,7 +276,7 @@ func addConsumedRDS(ctx context.Context, k8sClient client.Client, rdsClient clou
 	if !rds.IsConsumerAuthorized(&producer, ref.ResourceName, consumer.Namespace, consumer.Name) {
 		return nil
 	}
-	entry, entryFound := status.FindManagedResource(producer.Status.ManagedResources, resourceTypeRDS, ref.ResourceName)
+	entry, entryFound := status.FindHeldResource(producer.Status.ManagedResources, resourceTypeRDS, ref.ResourceName)
 	if !entryFound {
 		return nil
 	}
@@ -345,7 +345,7 @@ func addOwned(
 	region,
 	accountID string,
 ) error {
-	entry, entryFound := status.FindManagedResource(cr.Status.ManagedResources, resourceType, resourceName)
+	entry, entryFound := status.FindHeldResource(cr.Status.ManagedResources, resourceType, resourceName)
 	if !entryFound {
 		return nil
 	}

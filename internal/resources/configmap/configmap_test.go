@@ -856,3 +856,36 @@ func TestAddConsumedRDS_AnEntryTheOperatorDidNotWriteIsLeftOut(t *testing.T) {
 		t.Errorf("connection keys = %v, want none", got)
 	}
 }
+
+func TestEnsure_PublishesNothingForALetGoResource(t *testing.T) {
+	producer := &depsv1alpha1.AppDependencies{
+		Namespace: "team-b", Name: "platform-service",
+		Spec: depsv1alpha1.AppDependenciesSpec{
+			SQS: &depsv1alpha1.SQSSpec{Resources: []depsv1alpha1.SQSQueueSpec{
+				{Name: "shared-cache", SharedWith: []depsv1alpha1.SharedWithEntry{{Namespace: "team-a", Name: "checkout-service"}}},
+			}},
+		},
+		Status: depsv1alpha1.AppDependenciesStatus{ManagedResources: []depsv1alpha1.ManagedResource{
+			{Type: "sqs", Name: "shared-cache", ARN: "arn:aws:sqs:us-east-1:123456789012:team-b-platform-service-shared-cache",
+				State: depsv1alpha1.ManagedResourceStateRelinquished},
+		}},
+	}
+	consumer := &depsv1alpha1.AppDependencies{
+		Namespace: "team-a", Name: "checkout-service", UID: "uid-1",
+		Spec: depsv1alpha1.AppDependenciesSpec{
+			SQS: &depsv1alpha1.SQSSpec{Consumes: []depsv1alpha1.ConsumeRef{
+				{Namespace: "team-b", Name: "platform-service", ResourceName: "shared-cache"},
+			}},
+		},
+	}
+	c := fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(producer).Build()
+
+	for _, cr := range []*depsv1alpha1.AppDependencies{producer, consumer} {
+		if err := Ensure(context.Background(), c, c, nil, testRegion, testAccountID, cr); err != nil {
+			t.Fatalf("Ensure(%s): %v", cr.Name, err)
+		}
+		if data := getConfigMap(t, c, cr.Namespace, ConfigMapName(cr.Name)).Data; len(data) != 0 {
+			t.Errorf("%s's ConfigMap = %v, want nothing for a queue its owner let go", cr.Name, data)
+		}
+	}
+}

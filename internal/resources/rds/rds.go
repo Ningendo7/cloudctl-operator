@@ -198,13 +198,23 @@ func (e *ensurer) ensureResource(ctx context.Context, r depsv1alpha1.RDSInstance
 	}
 
 	recordedSG, _ := status.FindManagedResource(ledger, podNetworkIdentityResourceType, instanceSecurityGroupLedgerName(r.Name))
-	sgARN, err := ensureInstanceSecurityGroup(ctx, e.awsClient, e.ec2Client, e.k8sClient, e.namespace, e.crName, e.crUID, r.Name, r.DBSubnetGroupName, r.Engine, e.region, e.accountID, r.Adopt, r.SharedWith, recordedSG.ARN)
+	group, err := instanceSecurityGroup(ctx, e.awsClient, e.ec2Client, e.namespace, e.crName, e.crUID, r.Name, r.DBSubnetGroupName, e.region, e.accountID, r.Adopt, recordedSG.ARN)
 	if err != nil {
 		return ledger, fmt.Errorf("instance %q: security group: %w", r.Name, err)
 	}
-	ledger = recordInstanceSecurityGroup(ledger, r.Name, sgARN)
+	ledger = recordInstanceSecurityGroup(ledger, r.Name, group.arn)
 
-	opts := optionsFor(r, sgARN)
+	// Consumers no longer shared with lose their rules whatever happens next.
+	// New ones are let in only once the instance is known to be this CR's.
+	ingress, err := planIngress(ctx, e.k8sClient, group.id, group.ingress, r.Engine, e.namespace, e.crName, r.Name, r.SharedWith)
+	if err == nil {
+		err = ingress.revoke(ctx, e.ec2Client)
+	}
+	if err != nil {
+		return ledger, fmt.Errorf("instance %q: security group: %w", r.Name, err)
+	}
+
+	opts := optionsFor(r, group.arn)
 	ledger, err = e.resolveEncryptionKey(ctx, r, &opts, ledger)
 	if err != nil {
 		return ledger, err
@@ -212,9 +222,14 @@ func (e *ensurer) ensureResource(ctx context.Context, r depsv1alpha1.RDSInstance
 
 	ledger, err = ensureInstance(ctx, e.awsClient, e.namespace, e.crName, e.crUID, r.Name, opts, ledger, e.recordEvent)
 	if err != nil {
-		return ledger, fmt.Errorf("instance %q: %w", r.Name, err)
+		err = fmt.Errorf("instance %q: %w", r.Name, err)
 	}
-	return ledger, nil
+	if _, held := trackedInstance(ledger, r.Name); held {
+		if grantErr := ingress.grant(ctx, e.ec2Client); grantErr != nil {
+			err = errors.Join(err, fmt.Errorf("instance %q: security group: %w", r.Name, grantErr))
+		}
+	}
+	return ledger, err
 }
 
 // subnetGroupAuthorized reports whether an RDSSubnetGroupGrant hands the
@@ -390,7 +405,7 @@ func ensureInstanceObserving(
 	needsOwnershipCheck := !existingBeforeCheckFound || status.NeedsRevalidation(existingBeforeCheck)
 	if needsOwnershipCheck {
 		if err := ensureInstanceOwnership(ctx, awsClient, namespace, crName, crUID, instanceID, instanceARN, opts.adopt, recordEvent); err != nil {
-			return ledger, err
+			return letGoIfTakenOver(ledger, existingBeforeCheck, existingBeforeCheckFound, err), err
 		}
 	}
 
@@ -901,8 +916,25 @@ func isInTransitionError(err error) bool {
 // still responsible for. A relinquished one is not: it is no longer checked
 // against AWS, so its absence says nothing about this CR's data.
 func trackedInstance(ledger []depsv1alpha1.ManagedResource, resourceName string) (depsv1alpha1.ManagedResource, bool) {
-	entry, found := status.FindManagedResource(ledger, resourceType, resourceName)
-	return entry, found && entry.State != depsv1alpha1.ManagedResourceStateRelinquished
+	return status.FindHeldResource(ledger, resourceType, resourceName)
+}
+
+// takenOverError is a refusal because the instance's tags name another owner,
+// not because they are missing.
+type takenOverError struct{ error }
+
+func (e *takenOverError) Unwrap() error { return e.error }
+
+// letGoIfTakenOver marks a tracked instance whose tags now name another owner
+// as relinquished, so its password stops being mirrored and no consumer is let
+// in, until its tags are this CR's again. Missing tags are left as they are:
+// tags removed by mistake shouldn't cut the app off.
+func letGoIfTakenOver(ledger []depsv1alpha1.ManagedResource, entry depsv1alpha1.ManagedResource, found bool, err error) []depsv1alpha1.ManagedResource {
+	if _, taken := errors.AsType[*takenOverError](err); !taken || !found || entry.State == depsv1alpha1.ManagedResourceStateRelinquished {
+		return ledger
+	}
+	status.UpsertManagedResource(&ledger, status.Relinquished(entry))
+	return ledger
 }
 
 // ensureInstanceOwnership refuses an instance tagged for another CR, or for
@@ -917,6 +949,9 @@ func ensureInstanceOwnership(ctx context.Context, awsClient rdsAPI, namespace, c
 
 	if !cloudctlaws.IsClaimedBy(currentTags, namespace, crName, crUID) {
 		how, err := cloudctlaws.CheckExistingOwnership(ctx, "instance", instanceID, currentTags, namespace, crName, crUID, adopt)
+		if _, hasOwner := currentTags[cloudctlaws.OwnerTagKey]; err != nil && hasOwner {
+			return &takenOverError{err}
+		}
 		if err != nil {
 			return err
 		}

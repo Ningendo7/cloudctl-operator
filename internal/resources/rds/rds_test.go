@@ -2248,7 +2248,7 @@ func TestEnsure_ARelinquishedInstanceIsComparedWithTheSpecWhenDeclaredAgain(t *t
 	// Available, as a real instance is after a while.
 	instanceID := cloudctlaws.ResourceName("default", "checkout-service", resourceType, "orders-db", 63)
 	client.instances[instanceID].status = "available"
-	ledger, _, err = Cleanup(context.Background(), client, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
+	ledger, _, err = Cleanup(context.Background(), client, ec2Client, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
 	if err != nil {
 		t.Fatalf("Cleanup() error = %v", err)
 	}
@@ -2299,7 +2299,7 @@ func TestEnsure_ATrackedInstanceRefusesAnotherEngineOrSubnetGroup(t *testing.T) 
 	}
 	instanceID := cloudctlaws.ResourceName("default", "checkout-service", resourceType, "orders-db", 63)
 	client.instances[instanceID].status = "available"
-	if ledger, _, err = Cleanup(context.Background(), client, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil); err != nil {
+	if ledger, _, err = Cleanup(context.Background(), client, ec2Client, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil); err != nil {
 		t.Fatalf("Cleanup() error = %v", err)
 	}
 
@@ -2386,7 +2386,7 @@ func TestReleasedTagsFollowAnInstanceThatIsLetGoAndComesBack(t *testing.T) {
 	client.instances[instanceID].status = "available"
 	client.instances[instanceID].tags["team"] = "payments"
 
-	ledger, _, err = Cleanup(context.Background(), client, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
+	ledger, _, err = Cleanup(context.Background(), client, ec2Client, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
 	if err != nil {
 		t.Fatalf("Cleanup() error = %v", err)
 	}
@@ -2414,7 +2414,7 @@ func TestCleanup_LeavesNoReleasedTagsWhenTurnedOff(t *testing.T) {
 	entry, _ := status.FindManagedResource(ledger, resourceType, "orders-db")
 
 	ctx := cloudctlaws.WithReleaseTags(context.Background(), false)
-	if _, _, err := Cleanup(ctx, client, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil); err != nil {
+	if _, _, err := Cleanup(ctx, client, nil, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil); err != nil {
 		t.Fatalf("Cleanup() error = %v", err)
 	}
 	if cloudctlaws.HasReleaseTags(client.findByARN(entry.ARN).tags) {

@@ -47,6 +47,14 @@ func FindManagedResource(resources []depsv1alpha1.ManagedResource, resourceType,
 	return depsv1alpha1.ManagedResource{}, false
 }
 
+// FindHeldResource is FindManagedResource for a resource the CR still holds.
+// A relinquished entry stays only to keep its key and to notice the resource
+// going, so nothing is granted, published or mirrored on it.
+func FindHeldResource(resources []depsv1alpha1.ManagedResource, resourceType, name string) (depsv1alpha1.ManagedResource, bool) {
+	entry, found := FindManagedResource(resources, resourceType, name)
+	return entry, found && entry.State != depsv1alpha1.ManagedResourceStateRelinquished
+}
+
 // KeepRecorded copies onto a rebuilt entry what the check that rebuilt it
 // can't know: when the resource was created, and a pending deletion, which
 // the cleanup in the same pass cancels, lifting its deny. Without it, a
