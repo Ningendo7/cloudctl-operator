@@ -675,6 +675,18 @@ func TestLive_Ensure_FullInstanceLifecycle(t *testing.T) {
 			t.Errorf("expected the snapshot ledger entry to reach Verified, got %+v", snapEntry)
 		}
 
+		// Declared again with the same instance in place: AWS has to report
+		// the same DbiResourceId on the instance and on its snapshot for the
+		// snapshot to be deleted rather than kept.
+		ledger, _, err = Cleanup(ctx, rdsClient, namespace, crName, "uid-1", spec, ledger, false, nil)
+		if err != nil {
+			t.Fatalf("Cleanup() (declared again) error = %v", err)
+		}
+		if status.HasManagedResource(ledger, snapshotResourceType, resourceName) ||
+			status.HasManagedResource(ledger, snapshotResourceType, cloudctlaws.DerivedKey(resourceName, snapshotID)) {
+			t.Errorf("expected the snapshot retired once its instance was declared again, ledger %+v", ledger)
+		}
+
 		// Restore the instance to declared, matching what the outer
 		// t.Cleanup's real DeleteDBInstance call expects to find.
 		spec.Resources[0].DeletionPolicy = depsv1alpha1.DeletionPolicyRetain

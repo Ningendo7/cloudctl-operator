@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -55,6 +56,7 @@ func (e *fakeAWSError) ErrorFault() smithy.ErrorFault { return e.fault }
 // a caller dictate status either.
 type fakeInstance struct {
 	arn                   string
+	dbiResourceID         string
 	tags                  map[string]string
 	status                string
 	engine, engineVersion string
@@ -85,6 +87,7 @@ const awsManagedRDSKey = "arn:aws:kms:us-east-1:123456789012:key/aws-rds"
 
 type fakeSnapshot struct {
 	id, arn, instanceID, status string
+	dbiResourceID               string
 	tags                        map[string]string
 }
 
@@ -140,6 +143,10 @@ type fakeRDS struct {
 	// own create behavior, a deliberate test simplification over the real
 	// (always async) API.
 	snapshotStatus string
+
+	// instancesCreated numbers each created instance's DbiResourceId, which
+	// AWS never reuses for a new instance under an old name.
+	instancesCreated int
 }
 
 func newFakeRDS() *fakeRDS {
@@ -188,8 +195,10 @@ func (f *fakeRDS) CreateDBInstance(_ context.Context, in *rds.CreateDBInstanceIn
 	if in.ManageMasterUserPassword != nil {
 		manageMasterPassword = *in.ManageMasterUserPassword
 	}
+	f.instancesCreated++
 	f.instances[id] = &fakeInstance{
 		arn:                   arn,
+		dbiResourceID:         "db-" + strconv.Itoa(f.instancesCreated),
 		tags:                  tagsToMap(in.Tags),
 		status:                "available",
 		engine:                *in.Engine,
@@ -320,6 +329,7 @@ func (f *fakeRDS) DescribeDBInstances(_ context.Context, in *rds.DescribeDBInsta
 			{
 				DBInstanceArn:         &i.arn,
 				DBInstanceIdentifier:  &id,
+				DbiResourceId:         &i.dbiResourceID,
 				DBInstanceStatus:      &i.status,
 				Engine:                &i.engine,
 				EngineVersion:         &i.engineVersion,
@@ -401,6 +411,9 @@ func (f *fakeRDS) CreateDBSnapshot(_ context.Context, in *rds.CreateDBSnapshotIn
 	}
 	arn := "arn:aws:rds:us-east-1:123456789012:snapshot:" + id
 	snap := &fakeSnapshot{id: id, arn: arn, instanceID: *in.DBInstanceIdentifier, status: snapStatus, tags: tagsToMap(in.Tags)}
+	if source, ok := f.instances[*in.DBInstanceIdentifier]; ok {
+		snap.dbiResourceID = source.dbiResourceID
+	}
 	f.snapshots[id] = snap
 	return &rds.CreateDBSnapshotOutput{
 		DBSnapshot: &types.DBSnapshot{DBSnapshotIdentifier: &id, DBSnapshotArn: &arn, Status: &snap.status},
@@ -433,7 +446,10 @@ func (f *fakeRDS) DescribeDBSnapshots(_ context.Context, in *rds.DescribeDBSnaps
 		return &rds.DescribeDBSnapshotsOutput{}, nil
 	}
 	return &rds.DescribeDBSnapshotsOutput{
-		DBSnapshots: []types.DBSnapshot{{DBSnapshotIdentifier: &s.id, DBInstanceIdentifier: &s.instanceID, DBSnapshotArn: &s.arn, Status: &s.status, TagList: mapToTags(s.tags)}},
+		DBSnapshots: []types.DBSnapshot{{
+			DBSnapshotIdentifier: &s.id, DBInstanceIdentifier: &s.instanceID, DbiResourceId: &s.dbiResourceID,
+			DBSnapshotArn: &s.arn, Status: &s.status, TagList: mapToTags(s.tags),
+		}},
 	}, nil
 }
 
