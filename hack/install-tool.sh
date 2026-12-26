@@ -138,6 +138,12 @@ sha256_of() {
 
 select_tool
 
+# A tool that is the download itself is already this version when it has the
+# download's checksum, so make can call this on every run.
+if [[ -z $member && -f "$dest/$tool" && $(sha256_of "$dest/$tool") == "$sha256" ]]; then
+	exit 0
+fi
+
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 

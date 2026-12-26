@@ -39,9 +39,6 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Install kubebuilder
-        run: hack/install-tool.sh kubebuilder
-
       - name: Regenerate manifests, deepcopy code, and the Helm chart
         run: make manifests generate helm-generate
 

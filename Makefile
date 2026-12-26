@@ -337,6 +337,7 @@ KIND ?= kind
 KUSTOMIZE ?= $(LOCALBIN)/kustomize
 CONTROLLER_GEN ?= $(LOCALBIN)/controller-gen
 ENVTEST ?= $(LOCALBIN)/setup-envtest
+KUBEBUILDER ?= $(LOCALBIN)/kubebuilder
 GOLANGCI_LINT = $(LOCALBIN)/golangci-lint
 
 ## Tool Versions
@@ -363,6 +364,10 @@ $(KUSTOMIZE): $(LOCALBIN)
 controller-gen: $(CONTROLLER_GEN) ## Download controller-gen locally if necessary.
 $(CONTROLLER_GEN): $(LOCALBIN)
 	$(call go-install-tool,$(CONTROLLER_GEN),sigs.k8s.io/controller-tools/cmd/controller-gen,$(CONTROLLER_TOOLS_VERSION))
+
+.PHONY: kubebuilder
+kubebuilder: ## Install the kubebuilder version hack/install-tool.sh pins, checksum-verified, unless bin/ has it already.
+	@hack/install-tool.sh kubebuilder "$(LOCALBIN)"
 
 .PHONY: setup-envtest
 setup-envtest: envtest ## Download the binaries required for ENVTEST in the local bin directory.
@@ -421,8 +426,8 @@ HELM_CHART_DIR ?= charts/chart
 HELM_EXTRA_ARGS ?=
 
 .PHONY: helm-generate
-helm-generate: manifests generate ## Regenerate the Helm chart in charts/ from the current config/. Not run automatically by manifests/generate - may clobber hand-tuned chart customizations, so it's a deliberate, separate step.
-	kubebuilder edit --plugins=helm/v2-alpha --output-dir=charts --force
+helm-generate: manifests generate kubebuilder ## Regenerate the Helm chart in charts/ from the current config/. Not run automatically by manifests/generate - may clobber hand-tuned chart customizations, so it's a deliberate, separate step.
+	"$(KUBEBUILDER)" edit --plugins=helm/v2-alpha --output-dir=charts --force
 	@# Two known side effects of the command above, neither of which is a
 	@# real change worth tracking: it unconditionally rewrites
 	@# config/manager/kustomization.yaml with a static (and redundant -
@@ -450,96 +455,30 @@ helm-generate: manifests generate ## Regenerate the Helm chart in charts/ from t
 	@# this chart-only addition is always wiped on regeneration and has to
 	@# be reinserted here, anchored on livenessProbe: - the first stable,
 	@# always-present line right after where a container's env belongs.
-	sed -i '/^        livenessProbe:$$/i\
-        {{- if .Values.manager.extraEnv }}\
-        env:\
-          {{- toYaml .Values.manager.extraEnv | nindent 10 }}\
-        {{- end }}' charts/chart/templates/manager/manager.yaml
+	sed -i -f hack/helm/sed/manager-extra-env.sed charts/chart/templates/manager/manager.yaml
 	@# manager.podBaseSecurityGroupIds: chart-only, like extraEnv. The flag
 	@# it feeds is on the manager, and a named value is easier to find and
 	@# harder to get wrong than adding to manager.args, which replaces the
 	@# whole list (--leader-elect included) when set from the command line.
-	sed -i '/^        command:$$/i\
-        {{- with .Values.manager.podBaseSecurityGroupIds }}\
-        - --pod-base-security-group-ids={{ join "," . }}\
-        {{- end }}' charts/chart/templates/manager/manager.yaml
-	sed -i '/^    - --leader-elect$$/a\
-\
-  ## Security groups the pods of a CR using rds.consumes keep next to the\
-  ## database group, normally the EKS cluster security group. Security Groups\
-  ## for Pods replaces a pod'"'"'s groups with the ones it is given, so without\
-  ## these the pods can lose Service, load balancer and probe traffic.\
-  ##\
-  podBaseSecurityGroupIds: []' charts/chart/values.yaml
+	sed -i -f hack/helm/sed/manager-pod-base-sgs.sed charts/chart/templates/manager/manager.yaml
+	sed -i -f hack/helm/sed/values-pod-base-sgs.sed charts/chart/values.yaml
 	@# manager.releaseTags: chart-only, like podBaseSecurityGroupIds above. The
 	@# flag defaults to on, so only false needs to reach the manager.
-	sed -i '/^        command:$$/i\
-        {{- if eq (toString .Values.manager.releaseTags) "false" }}\
-        - --release-tags=false\
-        {{- end }}' charts/chart/templates/manager/manager.yaml
-	sed -i '/^  podBaseSecurityGroupIds: \[\]$$/a\
-\
-  ## Leave cloudctl.io/released-from and cloudctl.io/released-at tags on a\
-  ## retained resource when the operator lets go of it. They are not used as\
-  ## ownership. Set false to leave no tag.\
-  ##\
-  releaseTags: true' charts/chart/values.yaml
+	sed -i -f hack/helm/sed/manager-release-tags.sed charts/chart/templates/manager/manager.yaml
+	sed -i -f hack/helm/sed/values-release-tags.sed charts/chart/values.yaml
 	@# manager.extraEnv in values.yaml: the template reads it (see above), and
 	@# the tracing docs tell users to set it, so it has to be declared where
 	@# values.yaml says every field is.
-	sed -i '/^  releaseTags: true$$/a\
-\
-  ## Extra environment variables for the manager container, as Kubernetes env\
-  ## entries, for example OTEL_EXPORTER_OTLP_ENDPOINT to turn on tracing.\
-  ##\
-  extraEnv: []' charts/chart/values.yaml
+	sed -i -f hack/helm/sed/values-extra-env.sed charts/chart/values.yaml
 	@# manager.oidcProviderArn/oidcProviderUrl and extraVolumes/extraVolumeMounts:
 	@# the OIDC flags are required for any IAM role, and a named value is easier
 	@# to get right than rewriting manager.args; the volume values are read by the
 	@# plugin's template but never declared.
 	sed -i '/^  extraEnv: \[\]$$/r hack/helm/values-manager-extras.yaml' charts/chart/values.yaml
-	sed -i '/^        command:$$/i\
-        {{- with .Values.manager.oidcProviderArn }}\
-        - --oidc-provider-arn={{ . }}\
-        {{- end }}\
-        {{- with .Values.manager.oidcProviderUrl }}\
-        - --oidc-provider-url={{ . }}\
-        {{- end }}\
-        {{- with .Values.manager.iamPermissionsBoundaryArn }}\
-        - --iam-permissions-boundary-arn={{ . }}\
-        {{- end }}\
-        {{- with .Values.manager.iamRolePath }}\
-        - --iam-role-path={{ . }}\
-        {{- end }}\
-        {{- with .Values.manager.clusterName }}\
-        - --cluster-name={{ . }}\
-        {{- end }}\
-        {{- if eq (toString .Values.manager.reconcileUnlabelled) "false" }}\
-        - --reconcile-unlabelled=false\
-        {{- end }}\
-        {{- with .Values.manager.eksClusterName }}\
-        - --eks-cluster-name={{ . }}\
-        {{- end }}\
-        {{- with .Values.manager.defaultTags }}\
-        {{- $$tags := list }}{{- range $$key, $$value := . }}{{- $$tags = append $$tags (printf "%s=%s" $$key (toString $$value)) }}{{- end }}\
-        - --default-tags={{ join "," $$tags }}\
-        {{- end }}' charts/chart/templates/manager/manager.yaml
+	sed -i -f hack/helm/sed/manager-flags.sed charts/chart/templates/manager/manager.yaml
 	@# Default pod anti-affinity (the plugin emits an empty one), used only
 	@# when manager.affinity is unset and replicas > 1.
-	sed -i '/^      affinity: {{ toYaml \. | nindent 10 }}$$/a\
-      {{- else }}\
-      {{- if gt (int .Values.manager.replicas) 1 }}\
-      affinity:\
-        podAntiAffinity:\
-          preferredDuringSchedulingIgnoredDuringExecution:\
-          - weight: 100\
-            podAffinityTerm:\
-              topologyKey: kubernetes.io/hostname\
-              labelSelector:\
-                matchLabels:\
-                  app.kubernetes.io/name: {{ include "cloudctl-operator.name" . }}\
-                  app.kubernetes.io/instance: {{ .Release.Name }}\
-      {{- end }}' charts/chart/templates/manager/manager.yaml
+	sed -i -f hack/helm/sed/manager-affinity.sed charts/chart/templates/manager/manager.yaml
 	@# manager.image.repository: the plugin's own default ("controller")
 	@# can never resolve to a real, pullable image - point it at the real
 	@# published one by default instead, so `helm install` with no image
@@ -576,10 +515,7 @@ helm-generate: manifests generate ## Regenerate the Helm chart in charts/ from t
 	@# Aggregating it into the built-in view role is a separate, opt-in choice.
 	sed -i -e '/^rbac:$$/,/^$$/{' -e '/^    enabled: false$$/r hack/helm/values-rbac-viewer.yaml' -e '}' charts/chart/values.yaml
 	sed -i 's/^{{- if \.Values\.rbac\.helpers\.enabled }}$$/{{- if or .Values.rbac.helpers.enabled .Values.rbac.viewer.enabled }}/' charts/chart/templates/rbac/appdependencies-viewer-role.yaml
-	sed -i '/^    app\.kubernetes\.io\/instance: {{ \.Release\.Name }}$$/a\
-    {{- if .Values.rbac.viewer.aggregateToView }}\
-    rbac.authorization.k8s.io/aggregate-to-view: "true"\
-    {{- end }}' charts/chart/templates/rbac/appdependencies-viewer-role.yaml
+	sed -i -f hack/helm/sed/viewer-role-aggregate.sed charts/chart/templates/rbac/appdependencies-viewer-role.yaml
 	@# NOTES.txt: the plugin's is generic; ours warns about missing settings.
 	cp hack/helm/NOTES.txt charts/chart/templates/NOTES.txt
 	$(MAKE) policy-sample
