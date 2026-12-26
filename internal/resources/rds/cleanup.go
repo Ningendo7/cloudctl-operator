@@ -77,9 +77,11 @@ type CleanupResult struct {
 // CleanupReasonStuckPendingDeletion and gets a proactive, verified final
 // snapshot, so whoever eventually deletes it manually (console/CLI,
 // entirely outside this operator) has a confirmed restore point waiting.
+// Either way, an undeclared instance's group loses its consumers' rules.
 func Cleanup(
 	ctx context.Context,
 	awsClient rdsAPI,
+	ec2Client cloudctlaws.EC2Client,
 	namespace, crName, crUID string,
 	spec *depsv1alpha1.RDSSpec,
 	ledger []depsv1alpha1.ManagedResource,
@@ -93,7 +95,7 @@ func Cleanup(
 		}
 	}
 
-	c := &cleaner{awsClient: awsClient, namespace: namespace, crName: crName, crUID: crUID, recordEvent: recordEvent}
+	c := &cleaner{awsClient: awsClient, ec2Client: ec2Client, namespace: namespace, crName: crName, crUID: crUID, deleting: deleting, recordEvent: recordEvent}
 	updatedLedger = ledger
 	var firstErr error
 	for _, entry := range ledger {
@@ -127,7 +129,9 @@ func Cleanup(
 // cleaner carries what every entry in one Cleanup pass shares.
 type cleaner struct {
 	awsClient                rdsAPI
+	ec2Client                cloudctlaws.EC2Client
 	namespace, crName, crUID string
+	deleting                 bool
 	recordEvent              status.EventRecorder
 }
 
@@ -145,8 +149,15 @@ func (c *cleaner) restoreDeclared(ctx context.Context, entry depsv1alpha1.Manage
 	return retireFinalSnapshot(ctx, c.awsClient, c.namespace, c.crName, c.crUID, entry.Name, ledger, "the instance reappeared in spec", c.recordEvent)
 }
 
-// retain lets go of an undeclared entry whose policy is not Delete.
+// retain lets go of an undeclared entry whose policy is not Delete. Its
+// consumers' rules go first, and again at each recheck, so a failed revoke is
+// retried before the instance is let go.
 func (c *cleaner) retain(ctx context.Context, entry depsv1alpha1.ManagedResource, ledger []depsv1alpha1.ManagedResource, results []CleanupResult) ([]depsv1alpha1.ManagedResource, []CleanupResult, error) {
+	if c.deleting || entry.State != depsv1alpha1.ManagedResourceStateRelinquished || status.NeedsRelinquishedRecheck(entry) {
+		if err := c.revokeConsumers(ctx, entry, ledger); err != nil {
+			return ledger, results, err
+		}
+	}
 	ledger, retained, err := retainEntry(ctx, c.awsClient, c.namespace, c.crName, c.crUID, entry, ledger, c.recordEvent)
 	if retained {
 		results = append(results, CleanupResult{Name: entry.Name, Reason: CleanupReasonRetained})
@@ -172,6 +183,9 @@ func (c *cleaner) pendDeletion(ctx context.Context, entry depsv1alpha1.ManagedRe
 	if !owned {
 		return ledger, results, cloudctlaws.OwnershipLostError("instance", entry.Name, "act on it")
 	}
+	if err := c.revokeConsumers(ctx, entry, ledger); err != nil {
+		return ledger, results, err
+	}
 
 	if entry.PendingDeletionSince == nil {
 		ledger, results = markPendingDeletion(ledger, results, entry)
@@ -190,6 +204,29 @@ func (c *cleaner) pendDeletion(ctx context.Context, entry depsv1alpha1.ManagedRe
 	}
 	ledger, err = ensureFinalSnapshot(ctx, c.awsClient, c.namespace, c.crName, c.crUID, entry, ledger, c.recordEvent)
 	return ledger, results, err
+}
+
+// revokeConsumers removes every consumer's rule from the security group of an
+// instance that is no longer declared, so nothing shares it any more. A rule
+// left behind keeps the consumer's pods reaching the database and its pod
+// group from being deleted.
+func (c *cleaner) revokeConsumers(ctx context.Context, entry depsv1alpha1.ManagedResource, ledger []depsv1alpha1.ManagedResource) error {
+	group, found := status.FindManagedResource(ledger, podNetworkIdentityResourceType, instanceSecurityGroupLedgerName(entry.Name))
+	if !found {
+		return nil
+	}
+	instanceID, err := instanceIDFromARN(entry.ARN)
+	if err != nil {
+		return err
+	}
+	instance, found, err := lookupInstance(ctx, c.awsClient, instanceID)
+	if err != nil || !found {
+		return err
+	}
+	if err := revokeAllIngress(ctx, c.ec2Client, c.namespace, c.crName, c.crUID, group.ARN, aws.ToString(instance.Engine)); err != nil {
+		return fmt.Errorf("instance %q: revoking its consumers' network access: %w", entry.Name, err)
+	}
+	return nil
 }
 
 // retainEntry lets go of a retained instance, and rechecks a relinquished one

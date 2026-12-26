@@ -37,6 +37,25 @@ import (
 	"github.com/Ningendo7/cloudctl-operator/internal/status"
 )
 
+// ensureInstanceSecurityGroup is the group lookup and its full ingress
+// reconcile, as one pass of a declared instance this CR owns does them.
+func ensureInstanceSecurityGroup(
+	ctx context.Context,
+	rdsClient rdsAPI,
+	ec2Client cloudctlaws.EC2Client,
+	k8sClient client.Client,
+	namespace, crName, crUID, resourceName, dbSubnetGroupName, engine, region, accountID string,
+	adopt bool,
+	sharedWith []depsv1alpha1.SharedWithEntry,
+	recordedARN string,
+) (string, error) {
+	group, err := instanceSecurityGroup(ctx, rdsClient, ec2Client, namespace, crName, crUID, resourceName, dbSubnetGroupName, region, accountID, adopt, recordedARN)
+	if err != nil {
+		return "", err
+	}
+	return group.arn, reconcileIngress(ctx, ec2Client, k8sClient, group.id, group.ingress, engine, namespace, crName, resourceName, sharedWith, false)
+}
+
 // ensureSecurityGroup is ensureInstanceSecurityGroup with no group recorded,
 // as on an instance's first pass.
 func ensureSecurityGroup(

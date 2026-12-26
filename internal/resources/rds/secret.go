@@ -153,7 +153,7 @@ func buildCredentialsData(
 	}
 
 	for _, r := range cr.Spec.RDS.Resources {
-		entry, found := status.FindManagedResource(cr.Status.ManagedResources, resourceType, r.Name)
+		entry, found := status.FindHeldResource(cr.Status.ManagedResources, resourceType, r.Name)
 		if !found {
 			continue
 		}
