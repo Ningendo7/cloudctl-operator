@@ -37,10 +37,16 @@ import (
 // what cleanup_test.go is exercising.
 func setupInstance(t *testing.T, client *fakeRDS, namespace, crName, name string, deletionPolicy depsv1alpha1.DeletionPolicy) []depsv1alpha1.ManagedResource {
 	t.Helper()
+	return addInstance(t, client, namespace, crName, name, deletionPolicy, nil)
+}
+
+// addInstance is setupInstance onto an existing ledger.
+func addInstance(t *testing.T, client *fakeRDS, namespace, crName, name string, deletionPolicy depsv1alpha1.DeletionPolicy, ledger []depsv1alpha1.ManagedResource) []depsv1alpha1.ManagedResource {
+	t.Helper()
 	instanceID := cloudctlaws.ResourceNameFor(cloudctlaws.NameStyleRDS, namespace, crName, resourceType, name, 63)
 	ledger, err := createInstance(context.Background(), client, namespace, crName, "uid-1", instanceID, name,
 		instanceOptions{deletionPolicy: deletionPolicy, engine: "postgres", engineVersion: "16.3", instanceClass: "db.t4g.micro", dbSubnetGroupName: "sg", securityGroupID: "sg-1"},
-		nil, nil)
+		ledger, nil)
 	if err != nil {
 		t.Fatalf("setup createInstance() error = %v", err)
 	}
@@ -799,9 +805,11 @@ func TestCleanup_SupersededEpisode_PropagatesRetireFailure(t *testing.T) {
 
 	// Re-seed a tracked "old episode" entry directly to force the
 	// superseded path in ensureFinalSnapshot without relying on timing.
+	instance := client.instances[instanceIdentifier("default", "checkout-service", "orders-db")]
 	client.snapshots["some-older-snapshot-id"] = &fakeSnapshot{
 		id: "some-older-snapshot-id", arn: "arn:aws:rds:us-east-1:123456789012:snapshot:some-older-snapshot-id",
-		instanceID: "x", status: "available", tags: cloudctlaws.OwnerTags("default", "checkout-service", "uid-1"),
+		instanceID: "x", dbiResourceID: instance.dbiResourceID, status: "available",
+		tags: cloudctlaws.OwnerTags("default", "checkout-service", "uid-1"),
 	}
 	status.UpsertManagedResource(&ledger, depsv1alpha1.ManagedResource{
 		Type: snapshotResourceType, Name: "orders-db", ARN: "some-older-snapshot-id",
@@ -1158,5 +1166,124 @@ func TestCleanup_AFinalSnapshotEntryGoesOnceItsInstanceAndSnapshotAreGone(t *tes
 	cleanup()
 	if status.HasManagedResource(ledger, snapshotResourceType, "orders-db") {
 		t.Error("expected the entry dropped once the instance and the snapshot are both gone")
+	}
+}
+
+// snapshotOfRemovedInstance takes orders-db out of spec, with its entry on
+// key "k1", and returns once its final snapshot is available and Verified.
+func snapshotOfRemovedInstance(t *testing.T, client *fakeRDS) (ledger []depsv1alpha1.ManagedResource, snapshotID string) {
+	t.Helper()
+	ledger = setupInstance(t, client, "default", "checkout-service", "orders-db", depsv1alpha1.DeletionPolicyDelete)
+	entry, _ := status.FindManagedResource(ledger, resourceType, "orders-db")
+	entry.KMSKeyARN = "k1"
+	status.UpsertManagedResource(&ledger, entry)
+	ledger = setMarked(t, client, ledger, "orders-db")
+	ledger = backdatePendingDeletion(ledger, "orders-db", deletionQuietWindow+time.Minute)
+	ledger = cleanupPass(t, client, &depsv1alpha1.RDSSpec{}, ledger, "snapshot")
+	ledger = cleanupPass(t, client, &depsv1alpha1.RDSSpec{}, ledger, "verify")
+	snapshot, found := status.FindManagedResource(ledger, snapshotResourceType, "orders-db")
+	if !found || snapshot.State != depsv1alpha1.ManagedResourceStateVerified {
+		t.Fatalf("test setup: snapshot entry %+v (found=%v), want Verified", snapshot, found)
+	}
+	return ledger, snapshot.ARN
+}
+
+// assertSnapshotKept checks the snapshot was not deleted and is tracked under
+// its own name, still holding its key.
+func assertSnapshotKept(t *testing.T, client *fakeRDS, ledger []depsv1alpha1.ManagedResource, snapshotID string) {
+	t.Helper()
+	if client.deleteDBSnapshotCalls != 0 {
+		t.Fatalf("DeleteDBSnapshot called %d times for %v, want none", client.deleteDBSnapshotCalls, client.deletedSnapshotIDs)
+	}
+	if _, exists := client.snapshots[snapshotID]; !exists {
+		t.Fatal("the snapshot of the deleted instance is gone")
+	}
+	kept, found := status.FindManagedResource(ledger, snapshotResourceType, cloudctlaws.DerivedKey("orders-db", snapshotID))
+	if !found {
+		t.Fatalf("no entry for the kept snapshot in %+v", ledger)
+	}
+	if kept.ARN != snapshotID || kept.KMSKeyARN != "k1" || kept.State != depsv1alpha1.ManagedResourceStateVerified {
+		t.Errorf("kept entry = %+v, want ARN %q, key k1, Verified", kept, snapshotID)
+	}
+}
+
+func TestCleanup_ANewInstanceUnderTheNameKeepsTheSnapshotOfTheDeletedOne(t *testing.T) {
+	client := newFakeRDS()
+	ledger, snapshotID := snapshotOfRemovedInstance(t, client)
+
+	delete(client.instances, instanceIdentifier("default", "checkout-service", "orders-db"))
+	ledger = cleanupPass(t, client, &depsv1alpha1.RDSSpec{}, ledger, "deleted by hand")
+	if status.HasManagedResource(ledger, resourceType, "orders-db") {
+		t.Fatal("test setup: the instance entry should be gone")
+	}
+
+	ledger = addInstance(t, client, "default", "checkout-service", "orders-db", depsv1alpha1.DeletionPolicyDelete, ledger)
+	var events []string
+	spec := &depsv1alpha1.RDSSpec{Resources: []depsv1alpha1.RDSInstanceSpec{{Name: "orders-db"}}}
+	ledger, _, err := Cleanup(context.Background(), client, "default", "checkout-service", "uid-1", spec, ledger, false,
+		func(_, reason, _ string) { events = append(events, reason) })
+	if err != nil {
+		t.Fatalf("redeclare Cleanup() error = %v", err)
+	}
+
+	assertSnapshotKept(t, client, ledger, snapshotID)
+	if status.HasManagedResource(ledger, snapshotResourceType, "orders-db") {
+		t.Error("the name should be free for the new instance's own snapshot")
+	}
+	if !containsString(events, "FinalSnapshotKept") {
+		t.Errorf("events = %v, want FinalSnapshotKept", events)
+	}
+
+	delete(client.snapshots, snapshotID)
+	keptName := cloudctlaws.DerivedKey("orders-db", snapshotID)
+	kept, _ := status.FindManagedResource(ledger, snapshotResourceType, keptName)
+	old := metav1.NewTime(time.Now().Add(-status.RelinquishedRecheckInterval - time.Hour))
+	kept.LastVerifiedAt = &old
+	status.UpsertManagedResource(&ledger, kept)
+	ledger = cleanupPass(t, client, spec, ledger, "deleted the snapshot by hand")
+	if status.HasManagedResource(ledger, snapshotResourceType, keptName) {
+		t.Error("expected the kept entry dropped once its snapshot was deleted")
+	}
+}
+
+func TestCleanup_RedeclaringAnInstanceDeletedByHandKeepsItsSnapshot(t *testing.T) {
+	client := newFakeRDS()
+	ledger, snapshotID := snapshotOfRemovedInstance(t, client)
+
+	// Declared again before a pass saw the instance go: the entry is still there.
+	delete(client.instances, instanceIdentifier("default", "checkout-service", "orders-db"))
+	spec := &depsv1alpha1.RDSSpec{Resources: []depsv1alpha1.RDSInstanceSpec{{Name: "orders-db"}}}
+	ledger = cleanupPass(t, client, spec, ledger, "redeclare")
+
+	assertSnapshotKept(t, client, ledger, snapshotID)
+}
+
+func TestCleanup_ANewEpisodeKeepsTheSnapshotOfAReplacedInstance(t *testing.T) {
+	client := newFakeRDS()
+	client.snapshotStatus = "creating"
+	ledger := setupInstance(t, client, "default", "checkout-service", "orders-db", depsv1alpha1.DeletionPolicyDelete)
+	entry, _ := status.FindManagedResource(ledger, resourceType, "orders-db")
+	entry.KMSKeyARN = "k1"
+	status.UpsertManagedResource(&ledger, entry)
+	ledger = setMarked(t, client, ledger, "orders-db")
+	ledger = setPendingDeletionSince(ledger, "orders-db", time.Now().Add(-2*time.Hour))
+	ledger = cleanupPass(t, client, &depsv1alpha1.RDSSpec{}, ledger, "episode 1")
+	first, _ := status.FindManagedResource(ledger, snapshotResourceType, "orders-db")
+
+	// Replaced by hand while the snapshot was still being taken.
+	client.instances[instanceIdentifier("default", "checkout-service", "orders-db")].dbiResourceID = "db-replacement"
+	spec := &depsv1alpha1.RDSSpec{Resources: []depsv1alpha1.RDSInstanceSpec{{Name: "orders-db"}}}
+	ledger = cleanupPass(t, client, spec, ledger, "redeclare")
+	ledger = cleanupPass(t, client, &depsv1alpha1.RDSSpec{}, ledger, "episode 2 first pass")
+	ledger = setPendingDeletionSince(ledger, "orders-db", time.Now().Add(-time.Hour))
+	client.setSnapshotStatus(first.ARN, "available")
+	ledger = cleanupPass(t, client, &depsv1alpha1.RDSSpec{}, ledger, "episode 2 supersede")
+
+	assertSnapshotKept(t, client, ledger, first.ARN)
+
+	ledger = cleanupPass(t, client, &depsv1alpha1.RDSSpec{}, ledger, "episode 2 snapshot")
+	second, found := status.FindManagedResource(ledger, snapshotResourceType, "orders-db")
+	if !found || second.ARN == first.ARN || client.createDBSnapshotCalls != 2 {
+		t.Errorf("episode 2 snapshot entry %+v (found=%v), %d CreateDBSnapshot calls; want a second snapshot", second, found, client.createDBSnapshotCalls)
 	}
 }

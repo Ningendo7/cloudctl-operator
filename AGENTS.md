@@ -37,7 +37,9 @@ regeneration.
 The chart is regenerated wholesale, so a chart-only change goes in one of two places:
 
 - a `sed` in the `helm-generate` recipe in the `Makefile` (a value or template line inside an
-  existing block, as `extraEnv` and `podBaseSecurityGroupIds` are), or
+  existing block, as `extraEnv` and `podBaseSecurityGroupIds` are). One that inserts several
+  lines goes in a script under `hack/helm/sed/`, run with `sed -i -f`: macOS's make 3.81
+  drops the line breaks of a multi-line script written in the recipe. Or
 - a top-level block in `hack/helm/values-*.yaml`, appended to `values.yaml`.
 
 Then run `make helm-generate` and commit the result. Never remove `+kubebuilder:scaffold:*`

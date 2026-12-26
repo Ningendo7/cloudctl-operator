@@ -277,8 +277,9 @@ func markPendingDeletion(ledger []depsv1alpha1.ManagedResource, results []Cleanu
 // removed instance, recording it under snapshotResourceType. If a tracked
 // snapshot belongs to an older episode (entry.Name matches but the
 // derived ID doesn't - this instance was redeclared and removed again
-// since), it's superseded: retire it first and let the fresh one start on
-// a later pass once that's done, rather than tracking two at once.
+// since), it's superseded: retire it first, or keep it under its own name if
+// its instance is gone, and let the fresh one start on a later pass once
+// that's done, rather than tracking two at once.
 func ensureFinalSnapshot(
 	ctx context.Context,
 	awsClient rdsAPI,
@@ -368,7 +369,7 @@ func ensureFinalSnapshot(
 // its ledger entry. A no-op if nothing is tracked. One still mid-creation
 // is left tracked and rechecked next pass rather than deleted early -
 // DeleteDBSnapshot only works on an available snapshot, so a failed one is
-// just forgotten.
+// just forgotten. One taken of an instance that no longer exists is kept.
 func retireFinalSnapshot(
 	ctx context.Context,
 	awsClient rdsAPI,
@@ -415,6 +416,14 @@ func retireFinalSnapshot(
 		}
 	}
 
+	sameInstance, err := takenOfCurrentInstance(ctx, awsClient, namespace, crName, resourceName, snapshot)
+	if err != nil {
+		return ledger, err
+	}
+	if !sameInstance {
+		return keepFinalSnapshot(ledger, existing, recordEvent), nil
+	}
+
 	if _, err := awsClient.DeleteDBSnapshot(ctx, &rds.DeleteDBSnapshotInput{DBSnapshotIdentifier: &existing.ARN}); err != nil {
 		if _, ok := errors.AsType[*types.DBSnapshotNotFoundFault](err); !ok {
 			return ledger, wrapAWSError(err, fmt.Sprintf("deleting retired snapshot %q", existing.ARN))
@@ -425,6 +434,36 @@ func retireFinalSnapshot(
 		recordEvent("Normal", "FinalSnapshotRetired", fmt.Sprintf("Deleted final snapshot %q for %q - %s", existing.ARN, resourceName, why))
 	}
 	return ledger, nil
+}
+
+// takenOfCurrentInstance says whether the snapshot was taken of the instance
+// that has the name now. The name outlives a database deleted by hand, and the
+// snapshot of that one is its only copy.
+func takenOfCurrentInstance(ctx context.Context, awsClient rdsAPI, namespace, crName, resourceName string, snapshot types.DBSnapshot) (bool, error) {
+	instance, found, err := lookupInstance(ctx, awsClient, instanceIdentifier(namespace, crName, resourceName))
+	if err != nil || !found {
+		return false, err
+	}
+	source := aws.ToString(snapshot.DbiResourceId)
+	return source != "" && source == aws.ToString(instance.DbiResourceId), nil
+}
+
+// keepFinalSnapshot moves the entry of a snapshot whose instance is gone to a
+// name of its own. It keeps the snapshot's key, frees the name for the next
+// episode, and checkOrphanedSnapshots drops it once the snapshot is deleted.
+func keepFinalSnapshot(ledger []depsv1alpha1.ManagedResource, existing depsv1alpha1.ManagedResource, recordEvent status.EventRecorder) []depsv1alpha1.ManagedResource {
+	status.RemoveManagedResource(&ledger, snapshotResourceType, existing.Name)
+	kept := existing
+	kept.Name = cloudctlaws.DerivedKey(existing.Name, existing.ARN)
+	now := metav1.Now()
+	kept.State = depsv1alpha1.ManagedResourceStateVerified
+	kept.LastVerifiedAt = &now
+	status.UpsertManagedResource(&ledger, kept)
+	if recordEvent != nil {
+		recordEvent("Warning", "FinalSnapshotKept", fmt.Sprintf(
+			"Kept final snapshot %q: the RDS instance %s it was taken of no longer exists. Delete the snapshot by hand once it is not needed", existing.ARN, existing.Name))
+	}
+	return ledger
 }
 
 // verifyInstanceOwned reads the instance's ownership tags fresh. gone is
