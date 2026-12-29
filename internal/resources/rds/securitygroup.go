@@ -83,6 +83,23 @@ func narrowInstanceIngress(
 	return reconcileIngress(ctx, ec2Client, k8sClient, aws.ToString(known.GroupId), known.IpPermissions, engine, namespace, crName, resourceName, sharedWith, true)
 }
 
+// revokeAllIngress removes every consumer rule from the group, when it is
+// still this CR's. A group that is gone has none left.
+func revokeAllIngress(ctx context.Context, ec2Client cloudctlaws.EC2Client, namespace, crName, crUID, groupARN, engine string) error {
+	groupID := SecurityGroupIDFromARN(groupARN)
+	out, err := ec2Client.DescribeSecurityGroups(ctx, &ec2.DescribeSecurityGroupsInput{GroupIds: []string{groupID}})
+	if isGroupNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return wrapEC2Error(err, fmt.Sprintf("reading security group %q", groupID))
+	}
+	if len(out.SecurityGroups) == 0 || !cloudctlaws.IsOwnedBy(ec2TagsToMap(out.SecurityGroups[0].Tags), namespace, crName, crUID) {
+		return nil
+	}
+	return revokeStaleIngress(ctx, ec2Client, groupID, enginePort(engine), ingressGroups(out.SecurityGroups[0].IpPermissions, enginePort(engine)), nil)
+}
+
 // securityGroupName is ResourceName for an EC2 security group, which may not
 // be named in the format sg-*, as a namespace called sg-team would make it.
 func securityGroupName(namespace, crName, resourceType, key string) string {
@@ -94,45 +111,42 @@ func securityGroupName(namespace, crName, resourceType, key string) string {
 	return "g-" + cloudctlaws.ResourceName(namespace, crName, resourceType, key, maxLen-len("g-"))
 }
 
-// ensureInstanceSecurityGroup creates and owns one security group dedicated
-// to this RDS instance, never a shared one, so its ingress rules can be
-// corrected without overriding someone else's decision. It returns the
-// group's ARN. recordedARN is the group the ledger already records, if any: a
-// recorded group that still exists and is tagged as ours is used as it is,
-// since the instance's subnet group can't change and a subnet group's VPC is
-// immutable.
-func ensureInstanceSecurityGroup(
+// instanceGroup is an instance's security group as one lookup found it.
+type instanceGroup struct {
+	arn, id string
+	ingress []types.IpPermission
+}
+
+// instanceSecurityGroup finds or creates the one security group dedicated to
+// this RDS instance, never a shared one, so its ingress rules can be
+// corrected without overriding someone else's decision. recordedARN is the
+// group the ledger already records, if any: a recorded group that still
+// exists and is tagged as ours is used as it is, since the instance's subnet
+// group can't change and a subnet group's VPC is immutable.
+func instanceSecurityGroup(
 	ctx context.Context,
 	rdsClient rdsAPI,
 	ec2Client cloudctlaws.EC2Client,
-	k8sClient client.Client,
-	namespace, crName, crUID, resourceName, dbSubnetGroupName, engine, region, accountID string,
+	namespace, crName, crUID, resourceName, dbSubnetGroupName, region, accountID string,
 	adopt bool,
-	sharedWith []depsv1alpha1.SharedWithEntry,
 	recordedARN string,
-) (securityGroupARN string, err error) {
-	var groupID string
-	var currentIngress []types.IpPermission
+) (instanceGroup, error) {
+	var group instanceGroup
 	if known, ok := describeOwnedGroup(ctx, ec2Client, recordedARN, namespace, crName, crUID); ok {
-		groupID, currentIngress = aws.ToString(known.GroupId), known.IpPermissions
+		group.id, group.ingress = aws.ToString(known.GroupId), known.IpPermissions
 	} else {
 		vpcID, err := resolveVPCID(ctx, rdsClient, dbSubnetGroupName)
 		if err != nil {
-			return "", err
+			return instanceGroup{}, err
 		}
 		groupName := securityGroupName(namespace, crName, "rds-sg", resourceName)
-		groupID, currentIngress, err = findOrCreateSecurityGroup(ctx, ec2Client, namespace, crName, crUID, groupName, vpcID, adopt)
+		group.id, group.ingress, err = findOrCreateSecurityGroup(ctx, ec2Client, namespace, crName, crUID, groupName, vpcID, adopt)
 		if err != nil {
-			return "", err
+			return instanceGroup{}, err
 		}
 	}
-	arn := cloudctlaws.ARN("ec2", region, accountID, "security-group/"+groupID)
-
-	if err := reconcileIngress(ctx, ec2Client, k8sClient, groupID, currentIngress, engine, namespace, crName, resourceName, sharedWith, false); err != nil {
-		return arn, err
-	}
-
-	return arn, nil
+	group.arn = cloudctlaws.ARN("ec2", region, accountID, "security-group/"+group.id)
+	return group, nil
 }
 
 // instanceSecurityGroupSuffix keeps an instance's security group apart from
@@ -380,7 +394,88 @@ func reconcileIngress(
 	sharedWith []depsv1alpha1.SharedWithEntry,
 	revokeOnly bool,
 ) error {
+	plan, err := planIngress(ctx, k8sClient, groupID, current, engine, ownerNamespace, ownerName, resourceName, sharedWith)
+	if err != nil {
+		return err
+	}
+	var firstErr error
+	if !revokeOnly {
+		firstErr = plan.grant(ctx, ec2Client)
+	}
+	if err := plan.revoke(ctx, ec2Client); err != nil && firstErr == nil {
+		firstErr = err
+	}
+	return firstErr
+}
+
+// ingressPlan is who a group should let in, against who it does.
+type ingressPlan struct {
+	groupID       string
+	port          int32
+	have, desired map[string]bool
+	missing       []types.UserIdGroupPair
+}
+
+// planIngress resolves the consumers in sharedWith to their pod groups. A
+// failed read is an error, never a revocation.
+func planIngress(
+	ctx context.Context,
+	k8sClient client.Client,
+	groupID string,
+	current []types.IpPermission,
+	engine, ownerNamespace, ownerName, resourceName string,
+	sharedWith []depsv1alpha1.SharedWithEntry,
+) (ingressPlan, error) {
 	port := enginePort(engine)
+	plan := ingressPlan{groupID: groupID, port: port, have: ingressGroups(current, port), desired: map[string]bool{}}
+	for _, consumer := range sharedWith {
+		consumerGroupARN, ok, err := consumerPodSecurityGroupARN(ctx, k8sClient, consumer.Namespace, consumer.Name,
+			depsv1alpha1.ConsumeRef{Namespace: ownerNamespace, Name: ownerName, ResourceName: resourceName})
+		if err != nil {
+			return ingressPlan{}, err
+		}
+		if !ok {
+			// Forward reference not resolved yet - self-resolves on a
+			// later pass, same tolerance as every other cross-CR
+			// reference in this project.
+			continue
+		}
+		consumerGroupID := SecurityGroupIDFromARN(consumerGroupARN)
+		if !plan.desired[consumerGroupID] && !plan.have[consumerGroupID] {
+			plan.missing = append(plan.missing, types.UserIdGroupPair{GroupId: aws.String(consumerGroupID)})
+		}
+		plan.desired[consumerGroupID] = true
+	}
+	return plan, nil
+}
+
+// grant adds the rules of the consumers the group doesn't let in yet.
+func (p ingressPlan) grant(ctx context.Context, ec2Client cloudctlaws.EC2Client) error {
+	if len(p.missing) == 0 {
+		return nil
+	}
+	_, err := ec2Client.AuthorizeSecurityGroupIngress(ctx, &ec2.AuthorizeSecurityGroupIngressInput{
+		GroupId: &p.groupID,
+		IpPermissions: []types.IpPermission{{
+			IpProtocol:       aws.String("tcp"),
+			FromPort:         aws.Int32(p.port),
+			ToPort:           aws.Int32(p.port),
+			UserIdGroupPairs: p.missing,
+		}},
+	})
+	if err != nil && !isDuplicatePermission(err) {
+		return wrapEC2Error(err, fmt.Sprintf("granting ingress to %d consumer group(s)", len(p.missing)))
+	}
+	return nil
+}
+
+// revoke removes the rules of the consumers no longer shared with.
+func (p ingressPlan) revoke(ctx context.Context, ec2Client cloudctlaws.EC2Client) error {
+	return revokeStaleIngress(ctx, ec2Client, p.groupID, p.port, p.have, p.desired)
+}
+
+// ingressGroups returns the groups the rules on port let in.
+func ingressGroups(current []types.IpPermission, port int32) map[string]bool {
 	have := map[string]bool{}
 	for _, perm := range current {
 		if aws.ToInt32(perm.FromPort) != port || aws.ToInt32(perm.ToPort) != port {
@@ -392,49 +487,7 @@ func reconcileIngress(
 			}
 		}
 	}
-
-	desired := map[string]bool{}
-	var missing []types.UserIdGroupPair
-	for _, consumer := range sharedWith {
-		consumerGroupARN, ok, err := consumerPodSecurityGroupARN(ctx, k8sClient, consumer.Namespace, consumer.Name,
-			depsv1alpha1.ConsumeRef{Namespace: ownerNamespace, Name: ownerName, ResourceName: resourceName})
-		if err != nil {
-			// A failed read is not a revocation: keep every rule this pass.
-			return err
-		}
-		if !ok {
-			// Forward reference not resolved yet - self-resolves on a
-			// later pass, same tolerance as every other cross-CR
-			// reference in this project.
-			continue
-		}
-		consumerGroupID := SecurityGroupIDFromARN(consumerGroupARN)
-		if !desired[consumerGroupID] && !have[consumerGroupID] {
-			missing = append(missing, types.UserIdGroupPair{GroupId: aws.String(consumerGroupID)})
-		}
-		desired[consumerGroupID] = true
-	}
-
-	var firstErr error
-	if len(missing) > 0 && !revokeOnly {
-		_, err := ec2Client.AuthorizeSecurityGroupIngress(ctx, &ec2.AuthorizeSecurityGroupIngressInput{
-			GroupId: &groupID,
-			IpPermissions: []types.IpPermission{{
-				IpProtocol:       aws.String("tcp"),
-				FromPort:         aws.Int32(port),
-				ToPort:           aws.Int32(port),
-				UserIdGroupPairs: missing,
-			}},
-		})
-		if err != nil && !isDuplicatePermission(err) {
-			firstErr = wrapEC2Error(err, fmt.Sprintf("granting ingress to %d consumer group(s)", len(missing)))
-		}
-	}
-
-	if err := revokeStaleIngress(ctx, ec2Client, groupID, port, have, desired); err != nil && firstErr == nil {
-		firstErr = err
-	}
-	return firstErr
+	return have
 }
 
 // revokeStaleIngress removes ingress rules, on the engine's own port, for

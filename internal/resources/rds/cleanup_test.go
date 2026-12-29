@@ -85,7 +85,7 @@ func TestCleanup_RetainsByDefaultWhenRemovedFromSpec(t *testing.T) {
 	client := newFakeRDS()
 	ledger := setupInstance(t, client, "default", "checkout-service", "orders-db", depsv1alpha1.DeletionPolicyRetain)
 
-	updated, results, err := Cleanup(context.Background(), client, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
+	updated, results, err := Cleanup(context.Background(), client, nil, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
 	if err != nil {
 		t.Fatalf("Cleanup() error = %v", err)
 	}
@@ -106,7 +106,7 @@ func TestCleanup_RelinquishesOwnershipTagOnRetainedInstance(t *testing.T) {
 	entry, _ := status.FindManagedResource(ledger, resourceType, "orders-db")
 	instance := client.findByARN(entry.ARN)
 
-	_, results, err := Cleanup(context.Background(), client, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
+	_, results, err := Cleanup(context.Background(), client, nil, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
 	if err != nil {
 		t.Fatalf("Cleanup() error = %v", err)
 	}
@@ -122,13 +122,13 @@ func TestCleanup_RelinquishIsIdempotent(t *testing.T) {
 	client := newFakeRDS()
 	ledger := setupInstance(t, client, "default", "checkout-service", "orders-db", depsv1alpha1.DeletionPolicyRetain)
 
-	ledger, _, err := Cleanup(context.Background(), client, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
+	ledger, _, err := Cleanup(context.Background(), client, nil, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
 	if err != nil {
 		t.Fatalf("first Cleanup() error = %v", err)
 	}
 	// Second pass: ownership tag is already gone - must not error just
 	// because there's nothing left to relinquish.
-	_, results, err := Cleanup(context.Background(), client, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
+	_, results, err := Cleanup(context.Background(), client, nil, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
 	if err != nil {
 		t.Fatalf("second Cleanup() error = %v", err)
 	}
@@ -141,7 +141,7 @@ func TestCleanup_ReappearingInSpecCancelsPendingDeletion(t *testing.T) {
 	client := newFakeRDS()
 	ledger := setupInstance(t, client, "default", "checkout-service", "orders-db", depsv1alpha1.DeletionPolicyDelete)
 
-	ledger, _, err := Cleanup(context.Background(), client, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
+	ledger, _, err := Cleanup(context.Background(), client, nil, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
 	if err != nil {
 		t.Fatalf("Cleanup() error = %v", err)
 	}
@@ -151,7 +151,7 @@ func TestCleanup_ReappearingInSpecCancelsPendingDeletion(t *testing.T) {
 	}
 
 	spec := &depsv1alpha1.RDSSpec{Resources: []depsv1alpha1.RDSInstanceSpec{{Name: "orders-db"}}}
-	ledger, results, err := Cleanup(context.Background(), client, "default", "checkout-service", "uid-1", spec, ledger, false, nil)
+	ledger, results, err := Cleanup(context.Background(), client, nil, "default", "checkout-service", "uid-1", spec, ledger, false, nil)
 	if err != nil {
 		t.Fatalf("Cleanup() error = %v", err)
 	}
@@ -168,7 +168,7 @@ func TestCleanup_DeletePolicy_FirstPassMarksPendingDeletion(t *testing.T) {
 	client := newFakeRDS()
 	ledger := setupInstance(t, client, "default", "checkout-service", "orders-db", depsv1alpha1.DeletionPolicyDelete)
 
-	ledger, results, err := Cleanup(context.Background(), client, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
+	ledger, results, err := Cleanup(context.Background(), client, nil, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
 	if err != nil {
 		t.Fatalf("Cleanup() error = %v", err)
 	}
@@ -188,7 +188,7 @@ func TestCleanup_DeletePolicy_WithinQuietWindowStaysPending(t *testing.T) {
 	ledger := setupInstance(t, client, "default", "checkout-service", "orders-db", depsv1alpha1.DeletionPolicyDelete)
 	ledger = backdatePendingDeletion(setMarked(t, client, ledger, "orders-db"), "orders-db", deletionQuietWindow/2)
 
-	_, results, err := Cleanup(context.Background(), client, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
+	_, results, err := Cleanup(context.Background(), client, nil, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
 	if err != nil {
 		t.Fatalf("Cleanup() error = %v", err)
 	}
@@ -215,7 +215,7 @@ func TestCleanup_SnapshotFiresBeforeStuck(t *testing.T) {
 		t.Fatal("test assumption broken: PendingDeletionGracePeriod must be well beyond deletionQuietWindow")
 	}
 
-	ledger, results, err := Cleanup(context.Background(), client, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
+	ledger, results, err := Cleanup(context.Background(), client, nil, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
 	if err != nil {
 		t.Fatalf("Cleanup() error = %v", err)
 	}
@@ -236,7 +236,7 @@ func TestCleanup_SnapshotFiresBeforeStuck(t *testing.T) {
 // so each test's intent stays singular.
 func setMarked(t *testing.T, client *fakeRDS, ledger []depsv1alpha1.ManagedResource, name string) []depsv1alpha1.ManagedResource {
 	t.Helper()
-	ledger, _, err := Cleanup(context.Background(), client, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
+	ledger, _, err := Cleanup(context.Background(), client, nil, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
 	if err != nil {
 		t.Fatalf("setup Cleanup() error = %v", err)
 	}
@@ -249,7 +249,7 @@ func TestCleanup_DeletePolicy_PastGracePeriodEscalatesToStuck(t *testing.T) {
 	ledger = setMarked(t, client, ledger, "orders-db")
 	ledger = backdatePendingDeletion(ledger, "orders-db", PendingDeletionGracePeriod+time.Hour)
 
-	ledger, results, err := Cleanup(context.Background(), client, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
+	ledger, results, err := Cleanup(context.Background(), client, nil, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
 	if err != nil {
 		t.Fatalf("Cleanup() error = %v", err)
 	}
@@ -282,7 +282,7 @@ func TestCleanup_StuckInstance_SnapshotRequestedOnlyOnce(t *testing.T) {
 	ledger = setMarked(t, client, ledger, "orders-db")
 	ledger = backdatePendingDeletion(ledger, "orders-db", PendingDeletionGracePeriod+time.Hour)
 
-	ledger, _, err := Cleanup(context.Background(), client, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
+	ledger, _, err := Cleanup(context.Background(), client, nil, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
 	if err != nil {
 		t.Fatalf("first stuck Cleanup() error = %v", err)
 	}
@@ -292,7 +292,7 @@ func TestCleanup_StuckInstance_SnapshotRequestedOnlyOnce(t *testing.T) {
 
 	// Second pass: snapshot is still "creating" - must poll via
 	// DescribeDBSnapshots, not request a brand new one.
-	ledger, results, err := Cleanup(context.Background(), client, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
+	ledger, results, err := Cleanup(context.Background(), client, nil, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
 	if err != nil {
 		t.Fatalf("second stuck Cleanup() error = %v", err)
 	}
@@ -315,7 +315,7 @@ func TestCleanup_StuckInstance_SnapshotBecomesAvailable(t *testing.T) {
 	ledger = setMarked(t, client, ledger, "orders-db")
 	ledger = backdatePendingDeletion(ledger, "orders-db", PendingDeletionGracePeriod+time.Hour)
 
-	ledger, _, err := Cleanup(context.Background(), client, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
+	ledger, _, err := Cleanup(context.Background(), client, nil, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
 	if err != nil {
 		t.Fatalf("first stuck Cleanup() error = %v", err)
 	}
@@ -325,7 +325,7 @@ func TestCleanup_StuckInstance_SnapshotBecomesAvailable(t *testing.T) {
 
 	var events []string
 	recordEvent := func(eventType, reason, message string) { events = append(events, reason) }
-	ledger, _, err = Cleanup(context.Background(), client, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, recordEvent)
+	ledger, _, err = Cleanup(context.Background(), client, nil, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, recordEvent)
 	if err != nil {
 		t.Fatalf("second stuck Cleanup() error = %v", err)
 	}
@@ -342,7 +342,7 @@ func TestCleanup_StuckInstance_SnapshotBecomesAvailable(t *testing.T) {
 
 	// Third pass: already Verified - must not re-describe or re-create.
 	callsBefore := client.createDBSnapshotCalls
-	_, _, err = Cleanup(context.Background(), client, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
+	_, _, err = Cleanup(context.Background(), client, nil, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
 	if err != nil {
 		t.Fatalf("third stuck Cleanup() error = %v", err)
 	}
@@ -361,14 +361,14 @@ func TestCleanup_StuckInstance_SnapshotFailureIsSurfacedAsEvent(t *testing.T) {
 	// CreateDBSnapshotOutput, then the second pass's Describe call is what
 	// actually observes the failed status - matching how AWS's own
 	// snapshot status is only ever knowable asynchronously.
-	ledger, _, err := Cleanup(context.Background(), client, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
+	ledger, _, err := Cleanup(context.Background(), client, nil, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
 	if err != nil {
 		t.Fatalf("first stuck Cleanup() error = %v", err)
 	}
 
 	var events []string
 	recordEvent := func(eventType, reason, message string) { events = append(events, reason) }
-	ledger, _, err = Cleanup(context.Background(), client, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, recordEvent)
+	ledger, _, err = Cleanup(context.Background(), client, nil, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, recordEvent)
 	if err != nil {
 		t.Fatalf("second stuck Cleanup() error = %v", err)
 	}
@@ -402,7 +402,7 @@ func TestCleanup_CreateDBSnapshotAlreadyExists_RecoversGracefully(t *testing.T) 
 	}
 	client.snapshots[snapshotID] = &fakeSnapshot{id: snapshotID, arn: "arn:aws:rds:us-east-1:123456789012:snapshot:" + snapshotID, instanceID: instanceID, status: "available"}
 
-	ledger, results, err := Cleanup(context.Background(), client, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
+	ledger, results, err := Cleanup(context.Background(), client, nil, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
 	if err != nil {
 		t.Fatalf("Cleanup() error = %v", err)
 	}
@@ -428,7 +428,7 @@ func TestCleanup_BackInUse_DeletesVerifiedSnapshot(t *testing.T) {
 	ledger := setupInstance(t, client, "default", "checkout-service", "orders-db", depsv1alpha1.DeletionPolicyDelete)
 	ledger = setMarked(t, client, ledger, "orders-db")
 	ledger = backdatePendingDeletion(ledger, "orders-db", deletionQuietWindow+time.Minute)
-	ledger, _, err := Cleanup(context.Background(), client, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
+	ledger, _, err := Cleanup(context.Background(), client, nil, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
 	if err != nil {
 		t.Fatalf("snapshot-creating Cleanup() error = %v", err)
 	}
@@ -439,7 +439,7 @@ func TestCleanup_BackInUse_DeletesVerifiedSnapshot(t *testing.T) {
 	var events []string
 	recordEvent := func(eventType, reason, message string) { events = append(events, reason) }
 	spec := &depsv1alpha1.RDSSpec{Resources: []depsv1alpha1.RDSInstanceSpec{{Name: "orders-db"}}}
-	ledger, _, err = Cleanup(context.Background(), client, "default", "checkout-service", "uid-1", spec, ledger, false, recordEvent)
+	ledger, _, err = Cleanup(context.Background(), client, nil, "default", "checkout-service", "uid-1", spec, ledger, false, recordEvent)
 	if err != nil {
 		t.Fatalf("redeclare Cleanup() error = %v", err)
 	}
@@ -459,7 +459,7 @@ func TestCleanup_BackInUse_DeletesVerifiedSnapshot(t *testing.T) {
 
 	// Second pass: already gone - must not error or re-attempt deletion.
 	callsBefore := client.deleteDBSnapshotCalls
-	_, _, err = Cleanup(context.Background(), client, "default", "checkout-service", "uid-1", spec, ledger, false, nil)
+	_, _, err = Cleanup(context.Background(), client, nil, "default", "checkout-service", "uid-1", spec, ledger, false, nil)
 	if err != nil {
 		t.Fatalf("second redeclare Cleanup() error = %v", err)
 	}
@@ -474,7 +474,7 @@ func TestCleanup_BackInUse_SnapshotStillCreating_KeepsPollingUntilDeletable(t *t
 	ledger := setupInstance(t, client, "default", "checkout-service", "orders-db", depsv1alpha1.DeletionPolicyDelete)
 	ledger = setMarked(t, client, ledger, "orders-db")
 	ledger = backdatePendingDeletion(ledger, "orders-db", deletionQuietWindow+time.Minute)
-	ledger, _, err := Cleanup(context.Background(), client, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
+	ledger, _, err := Cleanup(context.Background(), client, nil, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
 	if err != nil {
 		t.Fatalf("snapshot-creating Cleanup() error = %v", err)
 	}
@@ -485,7 +485,7 @@ func TestCleanup_BackInUse_SnapshotStillCreating_KeepsPollingUntilDeletable(t *t
 	// attempt to delete it (AWS only allows deleting an available/failed
 	// snapshot), and must keep tracking it rather than abandoning it.
 	spec := &depsv1alpha1.RDSSpec{Resources: []depsv1alpha1.RDSInstanceSpec{{Name: "orders-db"}}}
-	ledger, _, err = Cleanup(context.Background(), client, "default", "checkout-service", "uid-1", spec, ledger, false, nil)
+	ledger, _, err = Cleanup(context.Background(), client, nil, "default", "checkout-service", "uid-1", spec, ledger, false, nil)
 	if err != nil {
 		t.Fatalf("redeclare Cleanup() error = %v", err)
 	}
@@ -499,7 +499,7 @@ func TestCleanup_BackInUse_SnapshotStillCreating_KeepsPollingUntilDeletable(t *t
 	// Now it finishes - the very next pass (instance still declared) must
 	// delete it.
 	client.setSnapshotStatus(snapshotID, "available")
-	ledger, _, err = Cleanup(context.Background(), client, "default", "checkout-service", "uid-1", spec, ledger, false, nil)
+	ledger, _, err = Cleanup(context.Background(), client, nil, "default", "checkout-service", "uid-1", spec, ledger, false, nil)
 	if err != nil {
 		t.Fatalf("follow-up redeclared Cleanup() error = %v", err)
 	}
@@ -517,13 +517,13 @@ func TestCleanup_BackInUse_FailedSnapshot_DropsTrackingWithoutDeleteCall(t *test
 	ledger := setupInstance(t, client, "default", "checkout-service", "orders-db", depsv1alpha1.DeletionPolicyDelete)
 	ledger = setMarked(t, client, ledger, "orders-db")
 	ledger = backdatePendingDeletion(ledger, "orders-db", deletionQuietWindow+time.Minute)
-	ledger, _, err := Cleanup(context.Background(), client, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
+	ledger, _, err := Cleanup(context.Background(), client, nil, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
 	if err != nil {
 		t.Fatalf("snapshot-creating Cleanup() error = %v", err)
 	}
 
 	spec := &depsv1alpha1.RDSSpec{Resources: []depsv1alpha1.RDSInstanceSpec{{Name: "orders-db"}}}
-	ledger, _, err = Cleanup(context.Background(), client, "default", "checkout-service", "uid-1", spec, ledger, false, nil)
+	ledger, _, err = Cleanup(context.Background(), client, nil, "default", "checkout-service", "uid-1", spec, ledger, false, nil)
 	if err != nil {
 		t.Fatalf("redeclare Cleanup() error = %v", err)
 	}
@@ -543,7 +543,7 @@ func TestCleanup_BackInUse_NoTrackedSnapshot_NoOp(t *testing.T) {
 	ledger = setMarked(t, client, ledger, "orders-db")
 
 	spec := &depsv1alpha1.RDSSpec{Resources: []depsv1alpha1.RDSInstanceSpec{{Name: "orders-db"}}}
-	_, _, err := Cleanup(context.Background(), client, "default", "checkout-service", "uid-1", spec, ledger, false, nil)
+	_, _, err := Cleanup(context.Background(), client, nil, "default", "checkout-service", "uid-1", spec, ledger, false, nil)
 	if err != nil {
 		t.Fatalf("Cleanup() error = %v", err)
 	}
@@ -559,14 +559,14 @@ func TestCleanup_BackInUse_PropagatesDescribeFailure(t *testing.T) {
 	ledger := setupInstance(t, client, "default", "checkout-service", "orders-db", depsv1alpha1.DeletionPolicyDelete)
 	ledger = setMarked(t, client, ledger, "orders-db")
 	ledger = backdatePendingDeletion(ledger, "orders-db", deletionQuietWindow+time.Minute)
-	ledger, _, err := Cleanup(context.Background(), client, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
+	ledger, _, err := Cleanup(context.Background(), client, nil, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
 	if err != nil {
 		t.Fatalf("snapshot-creating Cleanup() error = %v", err)
 	}
 
 	client.describeDBSnapshotsErr = &fakeAWSError{code: "ThrottlingException"}
 	spec := &depsv1alpha1.RDSSpec{Resources: []depsv1alpha1.RDSInstanceSpec{{Name: "orders-db"}}}
-	ledger, _, err = Cleanup(context.Background(), client, "default", "checkout-service", "uid-1", spec, ledger, false, nil)
+	ledger, _, err = Cleanup(context.Background(), client, nil, "default", "checkout-service", "uid-1", spec, ledger, false, nil)
 	if err == nil {
 		t.Fatal("expected DescribeDBSnapshots' failure to propagate")
 	}
@@ -580,7 +580,7 @@ func TestCleanup_BackInUse_PropagatesDeleteFailure(t *testing.T) {
 	ledger := setupInstance(t, client, "default", "checkout-service", "orders-db", depsv1alpha1.DeletionPolicyDelete)
 	ledger = setMarked(t, client, ledger, "orders-db")
 	ledger = backdatePendingDeletion(ledger, "orders-db", deletionQuietWindow+time.Minute)
-	ledger, _, err := Cleanup(context.Background(), client, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
+	ledger, _, err := Cleanup(context.Background(), client, nil, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
 	if err != nil {
 		t.Fatalf("snapshot-creating Cleanup() error = %v", err)
 	}
@@ -590,7 +590,7 @@ func TestCleanup_BackInUse_PropagatesDeleteFailure(t *testing.T) {
 
 	client.deleteDBSnapshotErr = &fakeAWSError{code: "ThrottlingException"}
 	spec := &depsv1alpha1.RDSSpec{Resources: []depsv1alpha1.RDSInstanceSpec{{Name: "orders-db"}}}
-	ledger, _, err = Cleanup(context.Background(), client, "default", "checkout-service", "uid-1", spec, ledger, false, nil)
+	ledger, _, err = Cleanup(context.Background(), client, nil, "default", "checkout-service", "uid-1", spec, ledger, false, nil)
 	if err == nil {
 		t.Fatal("expected DeleteDBSnapshot's failure to propagate")
 	}
@@ -604,7 +604,7 @@ func TestCleanup_BackInUse_DeleteNotFound_TreatedAsSuccess(t *testing.T) {
 	ledger := setupInstance(t, client, "default", "checkout-service", "orders-db", depsv1alpha1.DeletionPolicyDelete)
 	ledger = setMarked(t, client, ledger, "orders-db")
 	ledger = backdatePendingDeletion(ledger, "orders-db", deletionQuietWindow+time.Minute)
-	ledger, _, err := Cleanup(context.Background(), client, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
+	ledger, _, err := Cleanup(context.Background(), client, nil, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
 	if err != nil {
 		t.Fatalf("snapshot-creating Cleanup() error = %v", err)
 	}
@@ -616,7 +616,7 @@ func TestCleanup_BackInUse_DeleteNotFound_TreatedAsSuccess(t *testing.T) {
 	delete(client.snapshots, snapshotID)
 
 	spec := &depsv1alpha1.RDSSpec{Resources: []depsv1alpha1.RDSInstanceSpec{{Name: "orders-db"}}}
-	ledger, _, err = Cleanup(context.Background(), client, "default", "checkout-service", "uid-1", spec, ledger, false, nil)
+	ledger, _, err = Cleanup(context.Background(), client, nil, "default", "checkout-service", "uid-1", spec, ledger, false, nil)
 	if err != nil {
 		t.Fatalf("expected a NotFound on delete to be treated as success, got error: %v", err)
 	}
@@ -647,7 +647,7 @@ func TestCleanup_BackInUse_OnlyTouchesItsOwnInstanceSnapshot(t *testing.T) {
 	ledgerB = setMarked(t, client, ledgerB, "orders-db")
 	ledgerB = backdatePendingDeletion(ledgerB, "orders-db", deletionQuietWindow+time.Minute)
 	spec := &depsv1alpha1.RDSSpec{Resources: []depsv1alpha1.RDSInstanceSpec{{Name: "invoices-db"}}}
-	ledgerB, _, err = Cleanup(context.Background(), client, "default", "checkout-service", "uid-1", spec, ledgerB, false, nil)
+	ledgerB, _, err = Cleanup(context.Background(), client, nil, "default", "checkout-service", "uid-1", spec, ledgerB, false, nil)
 	if err != nil {
 		t.Fatalf("Cleanup() error = %v", err)
 	}
@@ -658,7 +658,7 @@ func TestCleanup_BackInUse_OnlyTouchesItsOwnInstanceSnapshot(t *testing.T) {
 	// Redeclare orders-db too - must only ever retire orders-db's own
 	// snapshot, never touch invoices-db (which never had one).
 	spec = &depsv1alpha1.RDSSpec{Resources: []depsv1alpha1.RDSInstanceSpec{{Name: "orders-db"}, {Name: "invoices-db"}}}
-	ledgerB, _, err = Cleanup(context.Background(), client, "default", "checkout-service", "uid-1", spec, ledgerB, false, nil)
+	ledgerB, _, err = Cleanup(context.Background(), client, nil, "default", "checkout-service", "uid-1", spec, ledgerB, false, nil)
 	if err != nil {
 		t.Fatalf("redeclare Cleanup() error = %v", err)
 	}
@@ -675,7 +675,7 @@ func TestCleanup_BackInUse_OnlyTouchesItsOwnInstanceSnapshot(t *testing.T) {
 // cleanupPass runs one Cleanup pass for the CR these tests share.
 func cleanupPass(t *testing.T, client *fakeRDS, spec *depsv1alpha1.RDSSpec, ledger []depsv1alpha1.ManagedResource, pass string) []depsv1alpha1.ManagedResource {
 	t.Helper()
-	ledger, _, err := Cleanup(context.Background(), client, "default", "checkout-service", "uid-1", spec, ledger, false, nil)
+	ledger, _, err := Cleanup(context.Background(), client, nil, "default", "checkout-service", "uid-1", spec, ledger, false, nil)
 	if err != nil {
 		t.Fatalf("%s Cleanup() error = %v", pass, err)
 	}
@@ -783,7 +783,7 @@ func TestCleanup_SupersededEpisode_PropagatesRetireFailure(t *testing.T) {
 	ledger := setupInstance(t, client, "default", "checkout-service", "orders-db", depsv1alpha1.DeletionPolicyDelete)
 	ledger = setMarked(t, client, ledger, "orders-db")
 	ledger = backdatePendingDeletion(ledger, "orders-db", deletionQuietWindow+time.Minute)
-	ledger, _, err := Cleanup(context.Background(), client, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
+	ledger, _, err := Cleanup(context.Background(), client, nil, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
 	if err != nil {
 		t.Fatalf("episode-1 Cleanup() error = %v", err)
 	}
@@ -792,7 +792,7 @@ func TestCleanup_SupersededEpisode_PropagatesRetireFailure(t *testing.T) {
 	client.setSnapshotStatus(firstSnapshotID, "available")
 
 	spec := &depsv1alpha1.RDSSpec{Resources: []depsv1alpha1.RDSInstanceSpec{{Name: "orders-db"}}}
-	ledger, _, err = Cleanup(context.Background(), client, "default", "checkout-service", "uid-1", spec, ledger, false, nil)
+	ledger, _, err = Cleanup(context.Background(), client, nil, "default", "checkout-service", "uid-1", spec, ledger, false, nil)
 	if err != nil {
 		t.Fatalf("redeclare Cleanup() error = %v", err)
 	}
@@ -817,13 +817,13 @@ func TestCleanup_SupersededEpisode_PropagatesRetireFailure(t *testing.T) {
 	})
 	client.deleteDBSnapshotErr = &fakeAWSError{code: "ThrottlingException"}
 
-	ledger, _, err = Cleanup(context.Background(), client, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
+	ledger, _, err = Cleanup(context.Background(), client, nil, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
 	if err != nil {
 		t.Fatalf("setup-remove-again Cleanup() error = %v", err)
 	}
 	ledger = backdatePendingDeletion(ledger, "orders-db", deletionQuietWindow+time.Minute)
 
-	_, _, err = Cleanup(context.Background(), client, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
+	_, _, err = Cleanup(context.Background(), client, nil, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
 	if err == nil {
 		t.Fatal("expected the superseded snapshot's delete failure to propagate")
 	}
@@ -836,7 +836,7 @@ func TestCleanup_PropagatesCreateDBSnapshotFailure(t *testing.T) {
 	ledger = setMarked(t, client, ledger, "orders-db")
 	ledger = backdatePendingDeletion(ledger, "orders-db", PendingDeletionGracePeriod+time.Hour)
 
-	_, results, err := Cleanup(context.Background(), client, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
+	_, results, err := Cleanup(context.Background(), client, nil, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
 	if err == nil {
 		t.Fatal("expected CreateDBSnapshot's failure to propagate")
 	}
@@ -851,13 +851,13 @@ func TestCleanup_PropagatesDescribeDBSnapshotsFailure(t *testing.T) {
 	ledger := setupInstance(t, client, "default", "checkout-service", "orders-db", depsv1alpha1.DeletionPolicyDelete)
 	ledger = setMarked(t, client, ledger, "orders-db")
 	ledger = backdatePendingDeletion(ledger, "orders-db", PendingDeletionGracePeriod+time.Hour)
-	ledger, _, err := Cleanup(context.Background(), client, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
+	ledger, _, err := Cleanup(context.Background(), client, nil, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
 	if err != nil {
 		t.Fatalf("first stuck Cleanup() error = %v", err)
 	}
 
 	client.describeDBSnapshotsErr = &fakeAWSError{code: "ThrottlingException"}
-	_, _, err = Cleanup(context.Background(), client, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
+	_, _, err = Cleanup(context.Background(), client, nil, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
 	if err == nil {
 		t.Fatal("expected DescribeDBSnapshots' failure to propagate")
 	}
@@ -868,7 +868,7 @@ func TestCleanup_PropagatesRemoveTagsFailure(t *testing.T) {
 	client.removeTagsFromResourceErr = &fakeAWSError{code: "ThrottlingException"}
 	ledger := setupInstance(t, client, "default", "checkout-service", "orders-db", depsv1alpha1.DeletionPolicyRetain)
 
-	_, _, err := Cleanup(context.Background(), client, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
+	_, _, err := Cleanup(context.Background(), client, nil, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
 	if err == nil {
 		t.Fatal("expected RemoveTagsFromResource's failure to propagate")
 	}
@@ -879,7 +879,7 @@ func TestCleanup_PropagatesListTagsFailureDuringRelinquish(t *testing.T) {
 	ledger := setupInstance(t, client, "default", "checkout-service", "orders-db", depsv1alpha1.DeletionPolicyRetain)
 	client.listTagsForResourceErr = &fakeAWSError{code: "ThrottlingException"}
 
-	_, _, err := Cleanup(context.Background(), client, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
+	_, _, err := Cleanup(context.Background(), client, nil, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
 	if err == nil {
 		t.Fatal("expected ListTagsForResource's failure during relinquish to propagate")
 	}
@@ -893,7 +893,7 @@ func TestCleanup_DeletingTrue_IgnoresSpecEntirely(t *testing.T) {
 	// a CR being deleted doesn't care what its own spec still says.
 	spec := &depsv1alpha1.RDSSpec{Resources: []depsv1alpha1.RDSInstanceSpec{{Name: "orders-db"}}}
 
-	_, results, err := Cleanup(context.Background(), client, "default", "checkout-service", "uid-1", spec, ledger, true, nil)
+	_, results, err := Cleanup(context.Background(), client, nil, "default", "checkout-service", "uid-1", spec, ledger, true, nil)
 	if err != nil {
 		t.Fatalf("Cleanup() error = %v", err)
 	}
@@ -909,7 +909,7 @@ func TestCleanup_IgnoresLedgerEntriesOfOtherResourceTypes(t *testing.T) {
 		{Type: podNetworkIdentityResourceType, Name: podNetworkIdentityLedgerName, ARN: "arn:aws:ec2:us-east-1:123456789012:security-group/sg-1", DeletionPolicy: depsv1alpha1.DeletionPolicyDelete},
 	}
 
-	updated, results, err := Cleanup(context.Background(), client, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
+	updated, results, err := Cleanup(context.Background(), client, nil, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
 	if err != nil {
 		t.Fatalf("Cleanup() error = %v", err)
 	}
@@ -965,7 +965,7 @@ func TestCleanup_DeletePolicy_RefusesToActOnInstanceNoLongerOwned(t *testing.T) 
 	ledger := setupInstance(t, client, "default", "checkout-service", "orders-db", depsv1alpha1.DeletionPolicyDelete)
 	delete(instanceTags(client, "default", "checkout-service", "orders-db"), cloudctlaws.OwnerTagKey)
 
-	ledger, results, err := Cleanup(context.Background(), client, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
+	ledger, results, err := Cleanup(context.Background(), client, nil, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
 	if err == nil || !strings.Contains(err.Error(), "no longer verified as owned") {
 		t.Fatalf("expected an ownership refusal, got %v", err)
 	}
@@ -978,7 +978,7 @@ func TestCleanup_DeletePolicy_RefusesToActOnInstanceNoLongerOwned(t *testing.T) 
 
 	// Past the quiet window it still must not snapshot a foreign instance.
 	ledger = backdatePendingDeletion(ledger, "orders-db", deletionQuietWindow+time.Minute)
-	if _, _, err = Cleanup(context.Background(), client, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil); err == nil {
+	if _, _, err = Cleanup(context.Background(), client, nil, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil); err == nil {
 		t.Fatal("expected the refusal to hold past the quiet window")
 	}
 	if client.createDBSnapshotCalls != 0 {
@@ -991,7 +991,7 @@ func TestCleanup_DeletePolicy_InstanceAlreadyGone_DropsLedgerEntry(t *testing.T)
 	ledger := setupInstance(t, client, "default", "checkout-service", "orders-db", depsv1alpha1.DeletionPolicyDelete)
 	delete(client.instances, cloudctlaws.ResourceName("default", "checkout-service", resourceType, "orders-db", 63))
 
-	ledger, _, err := Cleanup(context.Background(), client, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
+	ledger, _, err := Cleanup(context.Background(), client, nil, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
 	if err != nil {
 		t.Fatalf("Cleanup() error = %v", err)
 	}
@@ -1005,7 +1005,7 @@ func TestCleanup_FinalSnapshotIsTaggedAsOwned(t *testing.T) {
 	ledger := setupInstance(t, client, "default", "checkout-service", "orders-db", depsv1alpha1.DeletionPolicyDelete)
 	ledger = setMarked(t, client, ledger, "orders-db")
 	ledger = backdatePendingDeletion(ledger, "orders-db", deletionQuietWindow+time.Minute)
-	ledger, _, err := Cleanup(context.Background(), client, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
+	ledger, _, err := Cleanup(context.Background(), client, nil, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
 	if err != nil {
 		t.Fatalf("Cleanup() error = %v", err)
 	}
@@ -1020,7 +1020,7 @@ func TestCleanup_BackInUse_DoesNotDeleteSnapshotNoLongerOwned(t *testing.T) {
 	ledger := setupInstance(t, client, "default", "checkout-service", "orders-db", depsv1alpha1.DeletionPolicyDelete)
 	ledger = setMarked(t, client, ledger, "orders-db")
 	ledger = backdatePendingDeletion(ledger, "orders-db", deletionQuietWindow+time.Minute)
-	ledger, _, err := Cleanup(context.Background(), client, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
+	ledger, _, err := Cleanup(context.Background(), client, nil, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
 	if err != nil {
 		t.Fatalf("Cleanup() error = %v", err)
 	}
@@ -1031,7 +1031,7 @@ func TestCleanup_BackInUse_DoesNotDeleteSnapshotNoLongerOwned(t *testing.T) {
 	var events []string
 	recordEvent := func(_, reason, _ string) { events = append(events, reason) }
 	spec := &depsv1alpha1.RDSSpec{Resources: []depsv1alpha1.RDSInstanceSpec{{Name: "orders-db"}}}
-	ledger, _, err = Cleanup(context.Background(), client, "default", "checkout-service", "uid-1", spec, ledger, false, recordEvent)
+	ledger, _, err = Cleanup(context.Background(), client, nil, "default", "checkout-service", "uid-1", spec, ledger, false, recordEvent)
 	if err != nil {
 		t.Fatalf("redeclare Cleanup() error = %v", err)
 	}
@@ -1054,7 +1054,7 @@ func TestCleanup_RetainedInstanceDeletedByHand_IsForgotten(t *testing.T) {
 	ledger := setupInstance(t, client, "default", "checkout-service", "orders-db", depsv1alpha1.DeletionPolicyRetain)
 	delete(client.instances, cloudctlaws.ResourceName("default", "checkout-service", resourceType, "orders-db", 63))
 
-	updated, results, err := Cleanup(context.Background(), client, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
+	updated, results, err := Cleanup(context.Background(), client, nil, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil)
 	if err != nil {
 		t.Fatalf("Cleanup() error = %v", err)
 	}
@@ -1072,7 +1072,7 @@ func TestCleanup_ARetainedInstanceIsRelinquishedOnceAndKeptInTheLedger(t *testin
 	cleanup := func() {
 		t.Helper()
 		var err error
-		if ledger, _, err = Cleanup(context.Background(), client, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil); err != nil {
+		if ledger, _, err = Cleanup(context.Background(), client, nil, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil); err != nil {
 			t.Fatalf("Cleanup() error = %v", err)
 		}
 	}
@@ -1098,7 +1098,7 @@ func TestCleanup_ARelinquishedInstanceDeletedByHandIsForgottenAtTheNextRecheck(t
 	cleanup := func() {
 		t.Helper()
 		var err error
-		if ledger, _, err = Cleanup(context.Background(), client, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil); err != nil {
+		if ledger, _, err = Cleanup(context.Background(), client, nil, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil); err != nil {
 			t.Fatalf("Cleanup() error = %v", err)
 		}
 	}
@@ -1133,7 +1133,7 @@ func TestCleanup_AFinalSnapshotEntryGoesOnceItsInstanceAndSnapshotAreGone(t *tes
 	cleanup := func() {
 		t.Helper()
 		var err error
-		if ledger, _, err = Cleanup(context.Background(), client, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil); err != nil {
+		if ledger, _, err = Cleanup(context.Background(), client, nil, "default", "checkout-service", "uid-1", &depsv1alpha1.RDSSpec{}, ledger, false, nil); err != nil {
 			t.Fatalf("Cleanup() error = %v", err)
 		}
 	}
@@ -1220,7 +1220,7 @@ func TestCleanup_ANewInstanceUnderTheNameKeepsTheSnapshotOfTheDeletedOne(t *test
 	ledger = addInstance(t, client, "default", "checkout-service", "orders-db", depsv1alpha1.DeletionPolicyDelete, ledger)
 	var events []string
 	spec := &depsv1alpha1.RDSSpec{Resources: []depsv1alpha1.RDSInstanceSpec{{Name: "orders-db"}}}
-	ledger, _, err := Cleanup(context.Background(), client, "default", "checkout-service", "uid-1", spec, ledger, false,
+	ledger, _, err := Cleanup(context.Background(), client, nil, "default", "checkout-service", "uid-1", spec, ledger, false,
 		func(_, reason, _ string) { events = append(events, reason) })
 	if err != nil {
 		t.Fatalf("redeclare Cleanup() error = %v", err)

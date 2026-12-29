@@ -217,7 +217,7 @@ func ownedKeyGrants(cr *depsv1alpha1.AppDependencies, resourceType, name string)
 // grants. Only the current key gets readWrite, and only when readWrite is
 // set.
 func keyGrants(ledger []depsv1alpha1.ManagedResource, resourceType, name string, readWrite bool) []grant {
-	entry, found := status.FindManagedResource(ledger, resourceType, name)
+	entry, found := status.FindHeldResource(ledger, resourceType, name)
 	if !found {
 		return nil
 	}
@@ -328,10 +328,15 @@ func ownedOf[T any](items []T, nameAndEncryption func(T) (string, *depsv1alpha1.
 // explanation would be a real regression in visibility compared to a
 // consumed one.
 func recordOwned(grants []grant, skipped []string, cr *depsv1alpha1.AppDependencies, resourceType, name string) ([]grant, []string) {
-	if entry, found := status.FindManagedResource(cr.Status.ManagedResources, resourceType, name); found {
+	entry, found := status.FindManagedResource(cr.Status.ManagedResources, resourceType, name)
+	switch {
+	case !found:
+		return grants, append(skipped, fmt.Sprintf("owned %s resource %q not reconciled yet", resourceType, name))
+	case entry.State == depsv1alpha1.ManagedResourceStateRelinquished:
+		return grants, append(skipped, fmt.Sprintf("owned %s resource %q was let go and is not taken back yet", resourceType, name))
+	default:
 		return append(grants, grant{resourceType: resourceType, arn: entry.ARN, readWrite: true}), skipped
 	}
-	return grants, append(skipped, fmt.Sprintf("owned %s resource %q not reconciled yet", resourceType, name))
 }
 
 // resolveConsume fetches the producer CR, finds the matching sharedWith
@@ -360,7 +365,7 @@ func resolveConsume(ctx context.Context, k8sClient client.Client, consumer *deps
 	}
 	producer, grantedTo, encryption := lookup.producer, lookup.grantedTo, lookup.encryption
 
-	entry, found := status.FindManagedResource(producer.Status.ManagedResources, resourceType, ref.ResourceName)
+	entry, found := status.FindHeldResource(producer.Status.ManagedResources, resourceType, ref.ResourceName)
 	if !found {
 		return nil, prefix + ": not reconciled there yet", nil
 	}

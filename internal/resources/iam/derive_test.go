@@ -954,3 +954,45 @@ func TestDropCoveredKeyGrants_ListsEachKeyOnceWithTheWiderAccess(t *testing.T) {
 		t.Errorf("dropCoveredKeyGrants() = %+v, want %+v", grants, want)
 	}
 }
+
+// A relinquished entry stays only to keep its key. Declared again, the name
+// gets nothing until Ensure takes the resource back.
+func TestCollectGrants_ALetGoResourceDeclaredAgainIsNotGranted(t *testing.T) {
+	cr := &depsv1alpha1.AppDependencies{
+		Namespace: "default", Name: "checkout-service",
+		Spec: depsv1alpha1.AppDependenciesSpec{
+			SQS: &depsv1alpha1.SQSSpec{Resources: []depsv1alpha1.SQSQueueSpec{{Name: "orders"}}},
+		},
+		Status: depsv1alpha1.AppDependenciesStatus{ManagedResources: []depsv1alpha1.ManagedResource{
+			{Type: "sqs", Name: "orders", ARN: "arn:aws:sqs:us-east-1:123456789012:default-checkout-service-orders",
+				State: depsv1alpha1.ManagedResourceStateRelinquished, KMSKeyARN: consumedKeyARN},
+			{Type: "kms", Name: "cmk", ARN: consumedKeyARN},
+		}},
+	}
+
+	grants, skipped, err := collectGrants(context.Background(), newFakeK8sClient(), cr)
+	if err != nil {
+		t.Fatalf("collectGrants() error = %v", err)
+	}
+	if len(grants) != 0 {
+		t.Errorf("grants = %+v, want none on a resource the CR let go", grants)
+	}
+	if len(skipped) != 1 || !strings.Contains(skipped[0], "let go") {
+		t.Errorf("skipped = %v, want one reason saying it was let go", skipped)
+	}
+}
+
+func TestCollectGrants_AConsumerOfALetGoResourceIsNotGranted(t *testing.T) {
+	producer := producerCR("default", "checkout-service", []depsv1alpha1.SharedWithEntry{
+		{Namespace: "default", Name: "fulfillment-service", Access: depsv1alpha1.AccessLevelReadWrite},
+	}, "arn:aws:sqs:us-east-1:123456789012:default-checkout-service-orders")
+	producer.Status.ManagedResources[0].State = depsv1alpha1.ManagedResourceStateRelinquished
+
+	grants, skipped, err := collectGrants(context.Background(), newFakeK8sClient(producer), ordersConsumer())
+	if err != nil {
+		t.Fatalf("collectGrants() error = %v", err)
+	}
+	if len(grants) != 0 || len(skipped) != 1 {
+		t.Errorf("grants = %+v, skipped = %v; want no grant and one reason", grants, skipped)
+	}
+}

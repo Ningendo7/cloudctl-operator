@@ -638,7 +638,7 @@ func TestLive_Ensure_FullInstanceLifecycle(t *testing.T) {
 	var snapshotID string
 	t.Run("proactive snapshot before stuck deletion", func(t *testing.T) {
 		spec.Resources[0].DeletionPolicy = depsv1alpha1.DeletionPolicyDelete
-		ledger, _, err = Cleanup(ctx, rdsClient, namespace, crName, "uid-1", nil, ledger, false, nil)
+		ledger, _, err = Cleanup(ctx, rdsClient, ec2Client, namespace, crName, "uid-1", nil, ledger, false, nil)
 		if err != nil {
 			t.Fatalf("Cleanup() (mark pending) error = %v", err)
 		}
@@ -651,7 +651,7 @@ func TestLive_Ensure_FullInstanceLifecycle(t *testing.T) {
 		backdatedEntry.PendingDeletionSince = &backdated
 		status.UpsertManagedResource(&ledger, backdatedEntry)
 
-		ledger, _, err = Cleanup(ctx, rdsClient, namespace, crName, "uid-1", nil, ledger, false, nil)
+		ledger, _, err = Cleanup(ctx, rdsClient, ec2Client, namespace, crName, "uid-1", nil, ledger, false, nil)
 		if err != nil {
 			t.Fatalf("Cleanup() (create snapshot) error = %v", err)
 		}
@@ -666,7 +666,7 @@ func TestLive_Ensure_FullInstanceLifecycle(t *testing.T) {
 
 		waitForSnapshotStatus(t, rdsClient, snapshotID, "available", 15*time.Minute)
 
-		ledger, _, err = Cleanup(ctx, rdsClient, namespace, crName, "uid-1", nil, ledger, false, nil)
+		ledger, _, err = Cleanup(ctx, rdsClient, ec2Client, namespace, crName, "uid-1", nil, ledger, false, nil)
 		if err != nil {
 			t.Fatalf("Cleanup() (verify snapshot) error = %v", err)
 		}
@@ -678,7 +678,7 @@ func TestLive_Ensure_FullInstanceLifecycle(t *testing.T) {
 		// Declared again with the same instance in place: AWS has to report
 		// the same DbiResourceId on the instance and on its snapshot for the
 		// snapshot to be deleted rather than kept.
-		ledger, _, err = Cleanup(ctx, rdsClient, namespace, crName, "uid-1", spec, ledger, false, nil)
+		ledger, _, err = Cleanup(ctx, rdsClient, ec2Client, namespace, crName, "uid-1", spec, ledger, false, nil)
 		if err != nil {
 			t.Fatalf("Cleanup() (declared again) error = %v", err)
 		}
@@ -736,7 +736,7 @@ func TestLive_Ensure_FullInstanceLifecycle(t *testing.T) {
 		retained.PendingDeletionSince = nil
 		status.UpsertManagedResource(&ledger, retained)
 
-		ledger, _, err = Cleanup(ctx, rdsClient, namespace, crName, "uid-1", nil, ledger, false, nil)
+		ledger, _, err = Cleanup(ctx, rdsClient, ec2Client, namespace, crName, "uid-1", nil, ledger, false, nil)
 		if err != nil {
 			t.Fatalf("Cleanup() (retain) error = %v", err)
 		}
@@ -762,7 +762,7 @@ func TestLive_Ensure_FullInstanceLifecycle(t *testing.T) {
 		due := metav1.NewTime(time.Now().Add(-(status.RelinquishedRecheckInterval + time.Hour)))
 		relinquished.LastVerifiedAt = &due
 		status.UpsertManagedResource(&ledger, relinquished)
-		ledger, _, err = Cleanup(ctx, rdsClient, namespace, crName, "uid-1", nil, ledger, false, nil)
+		ledger, _, err = Cleanup(ctx, rdsClient, ec2Client, namespace, crName, "uid-1", nil, ledger, false, nil)
 		if err != nil {
 			t.Fatalf("Cleanup() (recheck) error = %v", err)
 		}
