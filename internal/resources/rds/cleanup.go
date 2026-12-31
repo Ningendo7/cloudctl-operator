@@ -67,6 +67,9 @@ const (
 type CleanupResult struct {
 	Name   string
 	Reason CleanupReason
+	// SnapshotFailed is set while the latest final snapshot of the instance
+	// has failed, retried or not.
+	SnapshotFailed bool
 }
 
 // Cleanup finds ledger entries for rds instances no longer declared in spec
@@ -118,7 +121,7 @@ func Cleanup(
 	}
 
 	var snapshotErr error
-	updatedLedger, snapshotErr = checkOrphanedSnapshots(ctx, awsClient, updatedLedger)
+	updatedLedger, snapshotErr = checkOrphanedSnapshots(ctx, awsClient, updatedLedger, recordEvent)
 	if snapshotErr != nil && firstErr == nil {
 		firstErr = snapshotErr
 	}
@@ -203,6 +206,9 @@ func (c *cleaner) pendDeletion(ctx context.Context, entry depsv1alpha1.ManagedRe
 		return ledger, results, nil
 	}
 	ledger, err = ensureFinalSnapshot(ctx, c.awsClient, c.namespace, c.crName, c.crUID, entry, ledger, c.recordEvent)
+	if snapshot, found := status.FindManagedResource(ledger, snapshotResourceType, entry.Name); found && snapshot.ObservedStatus == statusFailed {
+		results[len(results)-1].SnapshotFailed = true
+	}
 	return ledger, results, err
 }
 
@@ -259,9 +265,10 @@ func retainEntry(
 }
 
 // checkOrphanedSnapshots drops, about once a day, the entry of a final
-// snapshot whose instance is gone and which has been deleted too. The entry
+// snapshot whose instance is gone and which has been deleted too, and at once
+// that of one which failed, since nothing is left to snapshot. The entry
 // keeps the snapshot's key alive.
-func checkOrphanedSnapshots(ctx context.Context, awsClient rdsAPI, ledger []depsv1alpha1.ManagedResource) ([]depsv1alpha1.ManagedResource, error) {
+func checkOrphanedSnapshots(ctx context.Context, awsClient rdsAPI, ledger []depsv1alpha1.ManagedResource, recordEvent status.EventRecorder) ([]depsv1alpha1.ManagedResource, error) {
 	var firstErr error
 	for _, entry := range ledger {
 		if entry.Type != snapshotResourceType || status.HasManagedResource(ledger, resourceType, entry.Name) {
@@ -280,6 +287,12 @@ func checkOrphanedSnapshots(ctx context.Context, awsClient rdsAPI, ledger []deps
 		case err != nil:
 			if firstErr == nil {
 				firstErr = wrapAWSError(err, fmt.Sprintf("checking final snapshot %q of a removed instance", entry.ARN))
+			}
+		case aws.ToString(out.DBSnapshots[0].Status) == statusFailed:
+			status.RemoveManagedResource(&ledger, snapshotResourceType, entry.Name)
+			if recordEvent != nil {
+				recordEvent("Warning", "FinalSnapshotFailedInstanceGone", fmt.Sprintf(
+					"Final snapshot %q failed and the RDS instance it was of no longer exists; no longer tracking it", entry.ARN))
 			}
 		case aws.ToString(out.DBSnapshots[0].Status) == statusAvailable:
 			now := metav1.Now()
@@ -310,13 +323,44 @@ func markPendingDeletion(ledger []depsv1alpha1.ManagedResource, results []Cleanu
 	return ledger, append(results, CleanupResult{Name: entry.Name, Reason: pendingDeletionReason(since.Time)})
 }
 
-// ensureFinalSnapshot creates (once) and then polls a final snapshot for a
-// removed instance, recording it under snapshotResourceType. If a tracked
-// snapshot belongs to an older episode (entry.Name matches but the
-// derived ID doesn't - this instance was redeclared and removed again
-// since), it's superseded: retire it first, or keep it under its own name if
-// its instance is gone, and let the fresh one start on a later pass once
-// that's done, rather than tracking two at once.
+// finalSnapshotAttempts is how many final snapshots an episode takes before
+// it stops and leaves the failure to a person. A failure that persists, such
+// as a disabled key, fails every attempt alike.
+const finalSnapshotAttempts = 3
+
+// finalSnapshotRetryAfter is how long a failed final snapshot stands before
+// the next attempt.
+const finalSnapshotRetryAfter = time.Hour
+
+// finalSnapshotID names attempt n, from 1, of an episode's final snapshot.
+// The first keeps the name final snapshots have always had.
+func finalSnapshotID(namespace, crName, resourceName, episodeID string, attempt int) string {
+	parts := []string{resourceName, "final-snapshot", episodeID}
+	if attempt > 1 {
+		parts = append(parts, "attempt-"+strconv.Itoa(attempt))
+	}
+	return cloudctlaws.DerivedResourceNameFor(cloudctlaws.NameStyleRDS, namespace, crName, resourceType, 255, parts...)
+}
+
+// finalSnapshotAttempt is the attempt snapshotID is of this episode, or 0 for
+// one of another episode.
+func finalSnapshotAttempt(namespace, crName, resourceName, episodeID, snapshotID string) int {
+	for attempt := 1; attempt <= finalSnapshotAttempts; attempt++ {
+		if snapshotID == finalSnapshotID(namespace, crName, resourceName, episodeID, attempt) {
+			return attempt
+		}
+	}
+	return 0
+}
+
+// ensureFinalSnapshot creates and then polls a final snapshot for a removed
+// instance, recording it under snapshotResourceType, and takes another, a few
+// times at most, if it fails. If a tracked snapshot belongs to an older
+// episode (entry.Name matches but the ID is none of this episode's - this
+// instance was redeclared and removed again since), it's superseded: retire
+// it first, or keep it under its own name if its instance is gone, and let
+// the fresh one start on a later pass once that's done, rather than tracking
+// two at once.
 func ensureFinalSnapshot(
 	ctx context.Context,
 	awsClient rdsAPI,
@@ -329,13 +373,21 @@ func ensureFinalSnapshot(
 	// this function at all requires it. Folded into the ID so a later,
 	// separate episode never collides with an earlier one's snapshot.
 	episodeID := strconv.FormatInt(entry.PendingDeletionSince.Unix(), 10)
-	expectedSnapshotID := cloudctlaws.DerivedResourceNameFor(cloudctlaws.NameStyleRDS, namespace, crName, resourceType, 255, entry.Name, "final-snapshot", episodeID)
 
 	existing, existingFound := status.FindManagedResource(ledger, snapshotResourceType, entry.Name)
-	if existingFound && existing.ARN != expectedSnapshotID {
-		return retireFinalSnapshot(ctx, awsClient, namespace, crName, crUID, entry.Name, ledger, "superseded by a newer episode", recordEvent)
+	attempt := 0
+	if existingFound {
+		if attempt = finalSnapshotAttempt(namespace, crName, entry.Name, episodeID, existing.ARN); attempt == 0 {
+			return retireFinalSnapshot(ctx, awsClient, namespace, crName, crUID, entry.Name, ledger, "superseded by a newer episode", recordEvent)
+		}
 	}
-	if existingFound && existing.State == depsv1alpha1.ManagedResourceStateVerified {
+	switch {
+	case existingFound && existing.State == depsv1alpha1.ManagedResourceStateVerified:
+		return ledger, nil
+	case existingFound && existing.ObservedStatus != statusFailed:
+		return pollFinalSnapshot(ctx, awsClient, entry.Name, existing, attempt, ledger, recordEvent)
+	case existingFound && (attempt >= finalSnapshotAttempts ||
+		existing.ObservedStatusSince != nil && time.Since(existing.ObservedStatusSince.Time) < finalSnapshotRetryAfter):
 		return ledger, nil
 	}
 
@@ -343,35 +395,44 @@ func ensureFinalSnapshot(
 	if err != nil {
 		return ledger, err
 	}
-
-	if !existingFound {
-		snapshotID := expectedSnapshotID
-		_, createErr := awsClient.CreateDBSnapshot(ctx, &rds.CreateDBSnapshotInput{
-			DBInstanceIdentifier: &instanceID,
-			DBSnapshotIdentifier: &snapshotID,
-			Tags:                 mapToTags(cloudctlaws.CreationTags(namespace, crName, crUID)),
-		})
-		var alreadyExists *types.DBSnapshotAlreadyExistsFault
-		if createErr != nil && !errors.As(createErr, &alreadyExists) {
-			return ledger, wrapAWSError(createErr, fmt.Sprintf("creating final snapshot for stuck instance %q", entry.Name))
-		}
-		status.UpsertManagedResource(&ledger, depsv1alpha1.ManagedResource{
-			Type:           snapshotResourceType,
-			Name:           entry.Name,
-			ARN:            snapshotID,
-			State:          depsv1alpha1.ManagedResourceStateCreating,
-			DeletionPolicy: depsv1alpha1.DeletionPolicyRetain,
-			CreatedAt:      metav1.Now(),
-			// A snapshot of an encrypted instance is encrypted with the same
-			// key, which has to outlive it.
-			KMSKeyARN: entry.KMSKeyARN,
-		})
-		if recordEvent != nil {
-			recordEvent("Normal", "FinalSnapshotCreating", fmt.Sprintf("Taking a final snapshot %q of stuck RDS instance %s before any manual deletion", snapshotID, entry.Name))
-		}
-		return ledger, nil
+	snapshotID := finalSnapshotID(namespace, crName, entry.Name, episodeID, attempt+1)
+	_, createErr := awsClient.CreateDBSnapshot(ctx, &rds.CreateDBSnapshotInput{
+		DBInstanceIdentifier: &instanceID,
+		DBSnapshotIdentifier: &snapshotID,
+		Tags:                 mapToTags(cloudctlaws.CreationTags(namespace, crName, crUID)),
+	})
+	var alreadyExists *types.DBSnapshotAlreadyExistsFault
+	if createErr != nil && !errors.As(createErr, &alreadyExists) {
+		return ledger, wrapAWSError(createErr, fmt.Sprintf("creating final snapshot for stuck instance %q", entry.Name))
 	}
+	status.UpsertManagedResource(&ledger, depsv1alpha1.ManagedResource{
+		Type:           snapshotResourceType,
+		Name:           entry.Name,
+		ARN:            snapshotID,
+		State:          depsv1alpha1.ManagedResourceStateCreating,
+		DeletionPolicy: depsv1alpha1.DeletionPolicyRetain,
+		CreatedAt:      metav1.Now(),
+		// A snapshot of an encrypted instance is encrypted with the same
+		// key, which has to outlive it.
+		KMSKeyARN: entry.KMSKeyARN,
+	})
+	if recordEvent != nil {
+		recordEvent("Normal", "FinalSnapshotCreating", fmt.Sprintf("Taking a final snapshot %q of stuck RDS instance %s before any manual deletion", snapshotID, entry.Name))
+	}
+	return ledger, nil
+}
 
+// pollFinalSnapshot records a final snapshot that has become available, or
+// failed. A failure is reported once, when it is first seen.
+func pollFinalSnapshot(
+	ctx context.Context,
+	awsClient rdsAPI,
+	resourceName string,
+	existing depsv1alpha1.ManagedResource,
+	attempt int,
+	ledger []depsv1alpha1.ManagedResource,
+	recordEvent status.EventRecorder,
+) ([]depsv1alpha1.ManagedResource, error) {
 	describeOut, err := awsClient.DescribeDBSnapshots(ctx, &rds.DescribeDBSnapshotsInput{DBSnapshotIdentifier: &existing.ARN})
 	if err != nil {
 		return ledger, wrapAWSError(err, fmt.Sprintf("checking final snapshot %q", existing.ARN))
@@ -380,24 +441,32 @@ func ensureFinalSnapshot(
 		return ledger, nil
 	}
 
+	updated := existing
+	now := metav1.Now()
 	switch aws.ToString(describeOut.DBSnapshots[0].Status) {
 	case statusAvailable:
-		updated := existing
-		now := metav1.Now()
 		updated.State = depsv1alpha1.ManagedResourceStateVerified
 		updated.LastVerifiedAt = &now
-		status.UpsertManagedResource(&ledger, updated)
 		if recordEvent != nil {
-			recordEvent("Normal", "FinalSnapshotReady", fmt.Sprintf("Final snapshot %q of stuck RDS instance %s is available", existing.ARN, entry.Name))
+			recordEvent("Normal", "FinalSnapshotReady", fmt.Sprintf("Final snapshot %q of stuck RDS instance %s is available", existing.ARN, resourceName))
 		}
 	case statusFailed:
+		updated.ObservedStatus = statusFailed
+		updated.ObservedStatusSince = &now
+		next := fmt.Sprintf("another is taken in %s", finalSnapshotRetryAfter)
+		if attempt >= finalSnapshotAttempts {
+			next = "no more are taken; take one by hand before deleting the instance"
+		}
 		if recordEvent != nil {
-			recordEvent("Warning", "FinalSnapshotFailed", fmt.Sprintf("Final snapshot %q of stuck RDS instance %s failed - manual intervention needed before deleting it", existing.ARN, entry.Name))
+			recordEvent("Warning", "FinalSnapshotFailed", fmt.Sprintf("Final snapshot %q of stuck RDS instance %s failed (attempt %d of %d): %s",
+				existing.ARN, resourceName, attempt, finalSnapshotAttempts, next))
 		}
 	default:
 		// still in progress - leave the ledger entry as Creating, checked
 		// again next reconcile.
+		return ledger, nil
 	}
+	status.UpsertManagedResource(&ledger, updated)
 	return ledger, nil
 }
 

@@ -98,12 +98,7 @@ func rdsSection(r *AppDependenciesReconciler, original *depsv1alpha1.AppDependen
 			// value, same as SetDeletionBlocked during finalize.
 			conditionErr := err
 			if conditionErr == nil {
-				if names := stuckInstanceNames(results); len(names) > 0 {
-					conditionErr = &cloudctlaws.ReconcileError{
-						Err:    fmt.Errorf("instance(s) %s removed from spec and stuck pending manual deletion - billing continues, this operator will never delete them automatically", strings.Join(names, ", ")),
-						Reason: reasons.InstanceStuckPendingDeletion,
-					}
-				}
+				conditionErr = cleanupCondition(results)
 			}
 			setSectionCondition(ctx, cr, conditionTypeRDSReady, conditionErr, eventRecorderFor(r, cr))
 			return err
@@ -152,6 +147,31 @@ func rdsSection(r *AppDependenciesReconciler, original *depsv1alpha1.AppDependen
 			return true, nil, nil
 		},
 	}
+}
+
+// cleanupCondition is what the condition reports of a pass that otherwise
+// succeeded. A failed final snapshot comes first: deleted by hand, its
+// instance would leave no restore point.
+func cleanupCondition(results []rds.CleanupResult) error {
+	var failed []string
+	for _, res := range results {
+		if res.SnapshotFailed {
+			failed = append(failed, res.Name)
+		}
+	}
+	if len(failed) > 0 {
+		return &cloudctlaws.ReconcileError{
+			Err:    fmt.Errorf("the final snapshot of instance(s) %s failed - do not delete them until one is available", strings.Join(failed, ", ")),
+			Reason: reasons.FinalSnapshotFailed,
+		}
+	}
+	if names := stuckInstanceNames(results); len(names) > 0 {
+		return &cloudctlaws.ReconcileError{
+			Err:    fmt.Errorf("instance(s) %s removed from spec and stuck pending manual deletion - billing continues, this operator will never delete them automatically", strings.Join(names, ", ")),
+			Reason: reasons.InstanceStuckPendingDeletion,
+		}
+	}
+	return nil
 }
 
 // stuckInstanceNames returns the names of every rds result reported

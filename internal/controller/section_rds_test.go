@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -65,6 +66,42 @@ func TestStuckInstanceNames_NoneStuck(t *testing.T) {
 	}
 	if got := stuckInstanceNames(results); len(got) != 0 {
 		t.Errorf("expected no stuck names, got %v", got)
+	}
+}
+
+func TestCleanupCondition_AFailedFinalSnapshotComesBeforeAStuckInstance(t *testing.T) {
+	for name, tc := range map[string]struct {
+		results []rds.CleanupResult
+		want    string
+	}{
+		"nothing to report": {
+			results: []rds.CleanupResult{{Name: "invoices-db", Reason: rds.CleanupReasonPendingDeletion}},
+		},
+		"stuck": {
+			results: []rds.CleanupResult{{Name: "orders-db", Reason: rds.CleanupReasonStuckPendingDeletion}},
+			want:    reasons.InstanceStuckPendingDeletion,
+		},
+		"stuck and a failed snapshot": {
+			results: []rds.CleanupResult{
+				{Name: "orders-db", Reason: rds.CleanupReasonStuckPendingDeletion},
+				{Name: "archive-db", Reason: rds.CleanupReasonStuckPendingDeletion, SnapshotFailed: true},
+			},
+			want: reasons.FinalSnapshotFailed,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := cleanupCondition(tc.results)
+			got := ""
+			if reconcileErr, ok := errors.AsType[*cloudctlaws.ReconcileError](err); ok {
+				got = reconcileErr.Reason
+			}
+			if got != tc.want {
+				t.Errorf("reason = %q (%v), want %q", got, err, tc.want)
+			}
+			if tc.want == reasons.FinalSnapshotFailed && !strings.Contains(err.Error(), "archive-db") {
+				t.Errorf("message %q doesn't name the instance", err)
+			}
+		})
 	}
 }
 

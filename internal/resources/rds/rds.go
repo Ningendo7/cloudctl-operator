@@ -640,6 +640,9 @@ func createInstance(
 		recordEvent("Normal", "InstanceCreating", fmt.Sprintf("Creating RDS instance %s (waiting for available)", instanceARN))
 	}
 
+	// A new instance, so nothing an old entry under this name recorded, its
+	// key above all, applies to it.
+	status.RemoveManagedResource(&ledger, resourceType, resourceName)
 	now := metav1.Now()
 	status.UpsertManagedResource(&ledger, depsv1alpha1.ManagedResource{
 		Type:           resourceType,
@@ -660,10 +663,9 @@ func reconcileInstanceAttributes(ctx context.Context, awsClient rdsAPI, instance
 	otherChange := reconcileSizing(modify, cur, opts)
 	otherChange = reconcileBackupRetention(modify, cur, opts, instanceARN, recordEvent) || otherChange
 	storageGrowth := reconcileStorage(modify, instance, cur, opts, instanceARN, recordEvent)
-	upgrade, err := reconcileEngineVersion(ctx, awsClient, modify, cur, opts)
-	if err != nil {
-		return err
-	}
+	// A version that can't be sent holds back nothing else: storage growth
+	// above all may be urgent. It is reported once the rest is sent.
+	upgrade, versionErr := reconcileEngineVersion(ctx, awsClient, modify, cur, opts)
 	otherChange = otherChange || upgrade
 
 	groups, groupMissing := withSecurityGroup(instance, opts.securityGroupID)
@@ -676,9 +678,9 @@ func reconcileInstanceAttributes(ctx context.Context, awsClient rdsAPI, instance
 	settingChange = reconcileAutoscaling(modify, instance, opts) || settingChange
 
 	if !storageGrowth && !otherChange && !groupMissing && !protectionChange && !settingChange {
-		return nil
+		return versionErr
 	}
-	return sendModify(ctx, awsClient, modify, instance, instanceARN, opts, storageGrowth, otherChange, recordEvent)
+	return errors.Join(sendModify(ctx, awsClient, modify, instance, instanceARN, opts, storageGrowth, otherChange, recordEvent), versionErr)
 }
 
 // reconcileSizing sets the instance class and Multi-AZ, and reports whether
@@ -916,20 +918,20 @@ func recordObservedStatus(ledger *[]depsv1alpha1.ManagedResource, resourceName, 
 	status.UpsertManagedResource(ledger, entry)
 }
 
+// recordVerified keeps what Cleanup recorded on the entry, so a pending
+// deletion is still there for Cleanup to cancel.
 func recordVerified(ledger []depsv1alpha1.ManagedResource, ledgerName, arn string, deletionPolicy depsv1alpha1.DeletionPolicy) []depsv1alpha1.ManagedResource {
 	now := metav1.Now()
-	entry := depsv1alpha1.ManagedResource{CreatedAt: now}
+	entry := depsv1alpha1.ManagedResource{
+		Type: resourceType, Name: ledgerName, ARN: arn,
+		State: depsv1alpha1.ManagedResourceStateVerified, DeletionPolicy: deletionPolicy,
+		CreatedAt: now, LastVerifiedAt: &now,
+	}
 	if existing, existingFound := status.FindManagedResource(ledger, resourceType, ledgerName); existingFound {
-		entry.CreatedAt = existing.CreatedAt
 		entry.ObservedStatus = existing.ObservedStatus
 		entry.ObservedStatusSince = existing.ObservedStatusSince
 	}
-	entry.Type = resourceType
-	entry.Name = ledgerName
-	entry.ARN = arn
-	entry.State = depsv1alpha1.ManagedResourceStateVerified
-	entry.DeletionPolicy = deletionPolicy
-	entry.LastVerifiedAt = &now
+	status.KeepRecorded(ledger, &entry)
 	status.UpsertManagedResource(&ledger, entry)
 	return ledger
 }

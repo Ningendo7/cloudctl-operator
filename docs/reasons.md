@@ -32,6 +32,7 @@ the same reason, with the section at the start of its text.
 | `TableMissing` | Failing | The ledger knows a DynamoDB table that AWS no longer has. The operator does not create an empty replacement. | Restore it from a backup under the same name and set adopt: true, or remove the entry and add it again. |
 | `InstanceFailed` | Failing | AWS reports the RDS instance as failed. It is not retried. | Investigate the instance in AWS. |
 | `InstanceStuckPendingDeletion` | Failing | An RDS instance was removed from spec with deletionPolicy Delete. The operator never deletes an instance. | After the final snapshot is available, turn off deletion protection and delete it yourself, or add it back to spec. |
+| `FinalSnapshotFailed` | Failing | The final snapshot of an RDS instance removed from spec failed. It is taken up to three times, an hour apart. | Find the cause in the snapshot's events in AWS, and take a snapshot by hand before deleting the instance, or add it back to spec. |
 | `RoleHasExternalAttachments` | Failing | AWS refused to delete the IAM role because something other than this operator is attached to it. | Detach it, or delete the role yourself. |
 | `LegacyKMSKeyRef` | Failing | The CR uses the object form of kmsKeyRef from v0.2.0. | Follow Upgrading from v0.2.0 in docs/resources.md. |
 | `KMSKeyRefNotDeclared` | Failing | encryption.kmsKeyRef names a key that is not declared under kms.resources. | Declare the key, or correct the name. |

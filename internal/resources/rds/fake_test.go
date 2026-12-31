@@ -515,6 +515,7 @@ type fakeEC2 struct {
 
 	createSecurityGroupErr           error
 	describeSecurityGroupsErr        error
+	describeGroupByIDErr             error // only for a describe by group ID
 	authorizeSecurityGroupIngressErr error
 	revokeSecurityGroupIngressErr    error
 
@@ -573,6 +574,9 @@ func (f *fakeEC2) DescribeSecurityGroups(_ context.Context, in *ec2.DescribeSecu
 
 	var g *fakeSecurityGroup
 	if len(in.GroupIds) > 0 {
+		if f.describeGroupByIDErr != nil {
+			return nil, f.describeGroupByIDErr
+		}
 		g = f.groups[in.GroupIds[0]]
 	} else {
 		var name, vpcID string

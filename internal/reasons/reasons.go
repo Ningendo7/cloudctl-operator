@@ -187,6 +187,9 @@ var (
 	InstanceStuckPendingDeletion = register("InstanceStuckPendingDeletion", Failing,
 		"An RDS instance was removed from spec with deletionPolicy Delete. The operator never deletes an instance.",
 		"After the final snapshot is available, turn off deletion protection and delete it yourself, or add it back to spec.")
+	FinalSnapshotFailed = ownEvent(register("FinalSnapshotFailed", Failing,
+		"The final snapshot of an RDS instance removed from spec failed. It is taken up to three times, an hour apart.",
+		"Find the cause in the snapshot's events in AWS, and take a snapshot by hand before deleting the instance, or add it back to spec."))
 	RoleHasExternalAttachments = ownEvent(register("RoleHasExternalAttachments", Failing,
 		"AWS refused to delete the IAM role because something other than this operator is attached to it.",
 		"Detach it, or delete the role yourself."))

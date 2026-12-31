@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -30,7 +31,6 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
-	"github.com/aws/aws-sdk-go-v2/service/ec2/types"
 	"github.com/aws/smithy-go"
 
 	depsv1alpha1 "github.com/Ningendo7/cloudctl-operator/api/v1alpha1"
@@ -108,7 +108,7 @@ func EnsurePodNetworkIdentity(
 	}
 
 	existingEntry, existingEntryFound := status.FindManagedResource(ledger, podNetworkIdentityResourceType, podNetworkIdentityLedgerName)
-	groupID, freshlyVerified, resolved, err := podSecurityGroup(ctx, rdsClient, ec2Client, k8sClient, namespace, crName, crUID, consumes, ledger)
+	groupID, replaced, freshlyVerified, resolved, err := podSecurityGroup(ctx, rdsClient, ec2Client, k8sClient, namespace, crName, crUID, consumes, ledger)
 	if err != nil {
 		return ledger, err
 	}
@@ -152,7 +152,46 @@ func EnsurePodNetworkIdentity(
 		CreatedAt:      createdAt,
 		LastVerifiedAt: &lastVerifiedAt,
 	})
-	return ledger, nil
+	if replaced != "" {
+		retireReplacedPodGroup(&ledger, replaced, existingEntry)
+	}
+	return deleteReplacedPodGroups(ctx, ec2Client, namespace, crName, crUID, ledger)
+}
+
+// replacedPodGroupPrefix names the entries of pod groups left in a VPC that
+// nothing consumed is in any more. Pods started before the switch keep the
+// group until they restart, so it is deleted once nothing uses it.
+const replacedPodGroupPrefix = podNetworkIdentityLedgerName + "#"
+
+func retireReplacedPodGroup(ledger *[]depsv1alpha1.ManagedResource, arn string, previous depsv1alpha1.ManagedResource) {
+	now := metav1.Now()
+	status.UpsertManagedResource(ledger, depsv1alpha1.ManagedResource{
+		Type:                 podNetworkIdentityResourceType,
+		Name:                 replacedPodGroupPrefix + SecurityGroupIDFromARN(arn),
+		ARN:                  arn,
+		DeletionPolicy:       depsv1alpha1.DeletionPolicyDelete,
+		State:                depsv1alpha1.ManagedResourceStateVerified,
+		CreatedAt:            previous.CreatedAt,
+		PendingDeletionSince: &now,
+	})
+}
+
+// deleteReplacedPodGroups deletes every replaced pod group still recorded.
+// One in use is kept and waited out.
+func deleteReplacedPodGroups(ctx context.Context, ec2Client cloudctlaws.EC2Client, namespace, crName, crUID string, ledger []depsv1alpha1.ManagedResource) ([]depsv1alpha1.ManagedResource, error) {
+	updated := ledger
+	var errs []error
+	for _, entry := range ledger {
+		if entry.Type != podNetworkIdentityResourceType || !strings.HasPrefix(entry.Name, replacedPodGroupPrefix) {
+			continue
+		}
+		if err := deleteOwnedPodGroup(ctx, ec2Client, namespace, crName, crUID, entry.ARN, "deleting the pod security group of a VPC no longer consumed"); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		status.RemoveManagedResource(&updated, podNetworkIdentityResourceType, entry.Name)
+	}
+	return updated, errors.Join(errs...)
 }
 
 // podSecurityGroup returns the CR's pod security group, creating it if needed.
@@ -174,7 +213,9 @@ func EnsurePodNetworkIdentity(
 // mean a DescribeDBSubnetGroups call per consumes entry forever, for an
 // invariant that's already settled the vast majority of passes.
 //
-// resolved is false while no consumed producer has resolved yet.
+// replaced is the recorded group's arn when the VPC changes, for the caller
+// to retire once its replacement is in place. resolved is false while no
+// consumed producer has resolved yet.
 func podSecurityGroup(
 	ctx context.Context,
 	rdsClient rdsAPI,
@@ -183,27 +224,35 @@ func podSecurityGroup(
 	namespace, crName, crUID string,
 	consumes []depsv1alpha1.ConsumeRef,
 	ledger []depsv1alpha1.ManagedResource,
-) (groupID string, freshlyVerified, resolved bool, err error) {
+) (groupID, replaced string, freshlyVerified, resolved bool, err error) {
 	existingEntry, existingEntryFound := status.FindManagedResource(ledger, podNetworkIdentityResourceType, podNetworkIdentityLedgerName)
-	recordedGroup, stickyOK := existingPodIdentityGroup(ctx, ec2Client, ledger, namespace, crName, crUID)
-	vpcID := aws.ToString(recordedGroup.VpcId)
+	recordedGroup, stickyOK, err := describeRecordedGroup(ctx, ec2Client, existingEntry.ARN, namespace, crName, crUID)
+	if err != nil {
+		return "", "", false, false, err
+	}
+	recordedExists := stickyOK
+	recordedVPC := aws.ToString(recordedGroup.VpcId)
+	vpcID := recordedVPC
 	if stickyOK && existingEntryFound && !status.NeedsRevalidation(existingEntry) {
 		// Within the trust window - trust the existing VPC as-is.
 	} else if stickyOK {
 		if stickyOK, err = anyConsumedVPCMatches(ctx, rdsClient, k8sClient, consumes, vpcID); err != nil {
-			return "", false, false, err
+			return "", "", false, false, err
 		}
 		freshlyVerified = stickyOK
 	}
 	if !stickyOK {
 		dbSubnetGroupName, ok, err := firstConsumedSubnetGroupName(ctx, k8sClient, consumes)
 		if err != nil || !ok {
-			return "", false, false, err
+			return "", "", false, false, err
 		}
 		if vpcID, err = resolveVPCID(ctx, rdsClient, dbSubnetGroupName); err != nil {
-			return "", false, false, err
+			return "", "", false, false, err
 		}
 		freshlyVerified = true
+		if recordedExists && vpcID != recordedVPC {
+			replaced = existingEntry.ARN
+		}
 	}
 
 	// The group just described for the sticky VPC is the one wanted, if that
@@ -212,10 +261,10 @@ func podSecurityGroup(
 	if !stickyOK {
 		groupName := securityGroupName(namespace, crName, "rds-pod-sg", "network-identity")
 		if groupID, _, err = findOrCreateSecurityGroup(ctx, ec2Client, namespace, crName, crUID, groupName, vpcID, false); err != nil {
-			return "", false, false, err
+			return "", "", false, false, err
 		}
 	}
-	return groupID, freshlyVerified, true, nil
+	return groupID, replaced, freshlyVerified, true, nil
 }
 
 // firstConsumedSubnetGroupName reads the DB subnet group a pod security
@@ -264,17 +313,6 @@ func getProducer(ctx context.Context, k8sClient client.Client, ref depsv1alpha1.
 	default:
 		return producer, false, &cloudctlaws.ReconcileError{Err: fmt.Errorf("reading producer %s/%s: %w", ref.Namespace, ref.Name, err), Retryable: true}
 	}
-}
-
-// existingPodIdentityGroup returns a CR's already-published pod security
-// group, if it still exists and is tagged as ours. Its VPC is the one to keep
-// using; see EnsurePodNetworkIdentity.
-func existingPodIdentityGroup(ctx context.Context, ec2Client cloudctlaws.EC2Client, ledger []depsv1alpha1.ManagedResource, namespace, crName, crUID string) (types.SecurityGroup, bool) {
-	entry, entryFound := status.FindManagedResource(ledger, podNetworkIdentityResourceType, podNetworkIdentityLedgerName)
-	if !entryFound {
-		return types.SecurityGroup{}, false
-	}
-	return describeOwnedGroup(ctx, ec2Client, entry.ARN, namespace, crName, crUID)
 }
 
 // anyConsumedVPCMatches reports whether at least one of today's consumes
@@ -393,9 +431,10 @@ func CleanupPodNetworkIdentity(
 	namespace, crName, crUID, serviceAccountName string,
 	ledger []depsv1alpha1.ManagedResource,
 ) ([]depsv1alpha1.ManagedResource, error) {
+	ledger, replacedErr := deleteReplacedPodGroups(ctx, ec2Client, namespace, crName, crUID, ledger)
 	entry, entryFound := status.FindManagedResource(ledger, podNetworkIdentityResourceType, podNetworkIdentityLedgerName)
 	if !entryFound {
-		return ledger, nil
+		return ledger, replacedErr
 	}
 	if entry.PendingDeletionSince == nil {
 		now := metav1.Now()
@@ -410,20 +449,26 @@ func CleanupPodNetworkIdentity(
 	if err := serviceaccount.ReleaseNetworkIdentityLabel(ctx, k8sClient, namespace, crName, crUID, serviceAccountName); err != nil {
 		return ledger, fmt.Errorf("releasing network identity label on ServiceAccount %q: %w", serviceAccountName, err)
 	}
-
-	groupID := SecurityGroupIDFromARN(entry.ARN)
-	owned, err := securityGroupOwnedBy(ctx, ec2Client, groupID, namespace, crName, crUID)
-	if err != nil {
+	if err := deleteOwnedPodGroup(ctx, ec2Client, namespace, crName, crUID, entry.ARN, "deleting pod network identity security group"); err != nil {
 		return ledger, err
-	}
-	if owned {
-		if _, err := ec2Client.DeleteSecurityGroup(ctx, &ec2.DeleteSecurityGroupInput{GroupId: &groupID}); err != nil && !isGroupNotFound(err) {
-			return ledger, deleteGroupError(err, "deleting pod network identity security group")
-		}
 	}
 
 	status.RemoveManagedResource(&ledger, podNetworkIdentityResourceType, podNetworkIdentityLedgerName)
-	return ledger, nil
+	return ledger, replacedErr
+}
+
+// deleteOwnedPodGroup deletes the group when it is still this CR's. One still
+// used by a pod or named in another group's rule is waited out.
+func deleteOwnedPodGroup(ctx context.Context, ec2Client cloudctlaws.EC2Client, namespace, crName, crUID, arn, errContext string) error {
+	groupID := SecurityGroupIDFromARN(arn)
+	owned, err := securityGroupOwnedBy(ctx, ec2Client, groupID, namespace, crName, crUID)
+	if err != nil || !owned {
+		return err
+	}
+	if _, err := ec2Client.DeleteSecurityGroup(ctx, &ec2.DeleteSecurityGroupInput{GroupId: &groupID}); err != nil && !isGroupNotFound(err) {
+		return deleteGroupError(err, errContext)
+	}
+	return nil
 }
 
 // securityGroupOwnedBy reports whether groupID still carries this CR's

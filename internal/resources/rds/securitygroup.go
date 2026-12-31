@@ -279,17 +279,32 @@ func resolveVPCID(ctx context.Context, rdsClient rdsAPI, dbSubnetGroupName strin
 // tagged as this CR's. Anything else, an error included, is false, and the
 // caller does the full lookup, which reports it properly.
 func describeOwnedGroup(ctx context.Context, ec2Client cloudctlaws.EC2Client, arn, namespace, crName, crUID string) (types.SecurityGroup, bool) {
+	group, found, err := describeRecordedGroup(ctx, ec2Client, arn, namespace, crName, crUID)
+	return group, found && err == nil
+}
+
+// describeRecordedGroup is describeOwnedGroup for a caller with no lookup to
+// fall back on: found is false only for a group that is gone or not this
+// CR's, and a failed read is an error.
+func describeRecordedGroup(ctx context.Context, ec2Client cloudctlaws.EC2Client, arn, namespace, crName, crUID string) (types.SecurityGroup, bool, error) {
 	if arn == "" {
-		return types.SecurityGroup{}, false
+		return types.SecurityGroup{}, false, nil
 	}
-	out, err := ec2Client.DescribeSecurityGroups(ctx, &ec2.DescribeSecurityGroupsInput{GroupIds: []string{SecurityGroupIDFromARN(arn)}})
-	if err != nil || len(out.SecurityGroups) == 0 {
-		return types.SecurityGroup{}, false
+	groupID := SecurityGroupIDFromARN(arn)
+	out, err := ec2Client.DescribeSecurityGroups(ctx, &ec2.DescribeSecurityGroupsInput{GroupIds: []string{groupID}})
+	if isGroupNotFound(err) {
+		return types.SecurityGroup{}, false, nil
+	}
+	if err != nil {
+		return types.SecurityGroup{}, false, wrapEC2Error(err, fmt.Sprintf("reading security group %q", groupID))
+	}
+	if len(out.SecurityGroups) == 0 {
+		return types.SecurityGroup{}, false, nil
 	}
 	group := out.SecurityGroups[0]
 	tags := ec2TagsToMap(group.Tags)
 	if !cloudctlaws.IsOwnedBy(tags, namespace, crName, crUID) {
-		return types.SecurityGroup{}, false
+		return types.SecurityGroup{}, false, nil
 	}
 	// A recorded group never reaches findOrCreateSecurityGroup, so it is
 	// claimed for this cluster here.
@@ -298,10 +313,10 @@ func describeOwnedGroup(ctx context.Context, ec2Client cloudctlaws.EC2Client, ar
 			Resources: []string{aws.ToString(group.GroupId)},
 			Tags:      mapToEC2Tags(cloudctlaws.ClaimTags(tags, namespace, crName, crUID)),
 		}); err != nil {
-			return types.SecurityGroup{}, false
+			return types.SecurityGroup{}, false, wrapEC2Error(err, fmt.Sprintf("claiming security group %q", groupID))
 		}
 	}
-	return group, true
+	return group, true, nil
 }
 
 // mayTakeGroup refuses an existing group findOrCreateSecurityGroup may not
