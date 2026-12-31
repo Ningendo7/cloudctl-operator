@@ -53,7 +53,7 @@ func ensureInstanceSecurityGroup(
 	if err != nil {
 		return "", err
 	}
-	return group.arn, reconcileIngress(ctx, ec2Client, k8sClient, group.id, group.ingress, engine, namespace, crName, resourceName, sharedWith, false)
+	return group.arn, reconcileIngress(ctx, ec2Client, k8sClient, group.id, group.ingress, enginePort(engine), namespace, crName, resourceName, sharedWith, false)
 }
 
 // ensureSecurityGroup is ensureInstanceSecurityGroup with no group recorded,
@@ -506,12 +506,10 @@ func TestEnsureSecurityGroup_RevokesAllIngressWhenSharedWithEmptied(t *testing.T
 	}
 }
 
-// TestEnsureSecurityGroup_IgnoresRulesOnADifferentPort proves revocation
-// stays scoped to the engine's own port - a rule on some other port
-// (never one this package would create, but defensively left alone
-// rather than assumed to be ours) must survive even if its source group
-// isn't in the current desired set.
-func TestEnsureSecurityGroup_IgnoresRulesOnADifferentPort(t *testing.T) {
+// A rule on a port the instance doesn't listen on reaches nothing and keeps
+// the consumer's group from being deleted, so it goes. A port range is not a
+// rule this package writes, and stays.
+func TestEnsureSecurityGroup_RevokesRulesOnAnotherPortOnly(t *testing.T) {
 	rdsClient := newFakeRDS()
 	ec2Client := newFakeEC2()
 	k8sClient := fake.NewClientBuilder().WithScheme(newScheme(t)).Build()
@@ -522,22 +520,21 @@ func TestEnsureSecurityGroup_IgnoresRulesOnADifferentPort(t *testing.T) {
 		t.Fatalf("ensureSecurityGroup() error = %v", err)
 	}
 	groupID := SecurityGroupIDFromARN(arn)
-	ec2Client.groups[groupID].ingress = append(ec2Client.groups[groupID].ingress, fakeIngressRule{sourceGroupID: "sg-unrelated", fromPort: 9999, toPort: 9999})
+	portRange := fakeIngressRule{sourceGroupID: "sg-range", fromPort: 0, toPort: 65535}
+	ec2Client.groups[groupID].ingress = append(ec2Client.groups[groupID].ingress,
+		fakeIngressRule{sourceGroupID: "sg-other-port", fromPort: 9999, toPort: 9999}, portRange)
 
-	// Reconcile again with still-empty sharedWith - must not touch the
-	// foreign, different-port rule.
 	_, err = ensureSecurityGroup(context.Background(), rdsClient, ec2Client, k8sClient,
 		"default", "checkout-service", "uid-1", "orders-db", "prod-private-data-tier", "postgres", testRegion, testAccountID, false, nil)
 	if err != nil {
 		t.Fatalf("second ensureSecurityGroup() error = %v", err)
 	}
 
-	group := ec2Client.groups[groupID]
-	if len(group.ingress) != 1 || group.ingress[0].sourceGroupID != "sg-unrelated" {
-		t.Errorf("expected the foreign, different-port rule to survive untouched, got %+v", group.ingress)
+	if got := ec2Client.groups[groupID].ingress; !slices.Equal(got, []fakeIngressRule{portRange}) {
+		t.Errorf("ingress = %+v, want only the port range left", got)
 	}
-	if len(ec2Client.revokedGroupIDs) != 0 {
-		t.Errorf("expected no revocation of a rule on a different port, got %v", ec2Client.revokedGroupIDs)
+	if !slices.Equal(ec2Client.revokedGroupIDs, []string{"sg-other-port"}) {
+		t.Errorf("revoked %v, want [sg-other-port]", ec2Client.revokedGroupIDs)
 	}
 }
 

@@ -219,11 +219,11 @@ func (c *cleaner) revokeConsumers(ctx context.Context, entry depsv1alpha1.Manage
 	if err != nil {
 		return err
 	}
-	instance, found, err := lookupInstance(ctx, c.awsClient, instanceID)
+	_, found, err = lookupInstance(ctx, c.awsClient, instanceID)
 	if err != nil || !found {
 		return err
 	}
-	if err := revokeAllIngress(ctx, c.ec2Client, c.namespace, c.crName, c.crUID, group.ARN, aws.ToString(instance.Engine)); err != nil {
+	if err := revokeAllIngress(ctx, c.ec2Client, c.namespace, c.crName, c.crUID, group.ARN); err != nil {
 		return fmt.Errorf("instance %q: revoking its consumers' network access: %w", entry.Name, err)
 	}
 	return nil
