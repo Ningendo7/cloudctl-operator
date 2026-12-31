@@ -49,6 +49,8 @@ type fakeKMSClient struct {
 	// policyWrites and policyReads count PutKeyPolicy and GetKeyPolicy calls.
 	policyWrites int
 	policyReads  int
+
+	listResourceTagsErr error
 }
 
 func newFakeKMSClient() *fakeKMSClient {
@@ -145,6 +147,9 @@ func (f *fakeKMSClient) PutKeyPolicy(_ context.Context, in *kms.PutKeyPolicyInpu
 }
 
 func (f *fakeKMSClient) ListResourceTags(_ context.Context, in *kms.ListResourceTagsInput, _ ...func(*kms.Options)) (*kms.ListResourceTagsOutput, error) {
+	if f.listResourceTagsErr != nil {
+		return nil, f.listResourceTagsErr
+	}
 	arn := f.resolve(*in.KeyId)
 	if arn == "" {
 		return nil, &types.NotFoundException{}

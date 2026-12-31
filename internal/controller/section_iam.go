@@ -18,11 +18,8 @@ package controller
 
 import (
 	"context"
-	"errors"
 
 	depsv1alpha1 "github.com/Ningendo7/cloudctl-operator/api/v1alpha1"
-	cloudctlaws "github.com/Ningendo7/cloudctl-operator/internal/aws"
-	"github.com/Ningendo7/cloudctl-operator/internal/reasons"
 	"github.com/Ningendo7/cloudctl-operator/internal/resources/iam"
 	"github.com/Ningendo7/cloudctl-operator/internal/resources/serviceaccount"
 	"github.com/Ningendo7/cloudctl-operator/internal/status"
@@ -138,16 +135,6 @@ func iamSection(r *AppDependenciesReconciler) section {
 			ledger, err := iam.Cleanup(ctx, r.AWSClients.IAM, r.Client, cr, cr.Status.ManagedResources, true)
 			cr.Status.ManagedResources = ledger
 			if err != nil {
-				var reconcileErr *cloudctlaws.ReconcileError
-				if errors.As(err, &reconcileErr) && reconcileErr.Reason == reasons.RoleHasExternalAttachments {
-					// Waiting on a person, so say so on the CR, where they
-					// will look, as well as in the log; the error still
-					// requeues it.
-					status.SetDeletionBlocked(&cr.Status.Conditions, cr.Generation, []string{err.Error()})
-					if recordEvent := eventRecorderFor(r, cr); recordEvent != nil {
-						recordEvent("Warning", reasons.RoleHasExternalAttachments, err.Error())
-					}
-				}
 				return false, nil, err
 			}
 			cr.Status.IAMRoleARN = ""

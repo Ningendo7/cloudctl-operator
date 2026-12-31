@@ -312,6 +312,9 @@ func finalizeDesiredState(ctx context.Context, r *AppDependenciesReconciler, cr 
 				firstErr = err
 			}
 			allDone = false
+			if !errors.Is(err, cloudctlaws.ErrRateLimitWait) {
+				blocked = append(blocked, reportDeletionError(r, cr, s.name, err))
+			}
 			continue
 		}
 		if !done {
@@ -320,16 +323,48 @@ func finalizeDesiredState(ctx context.Context, r *AppDependenciesReconciler, cr 
 		}
 	}
 
-	// A hard error already gets its own visibility via the deletion
-	// reconcile's own log line and standard requeue/backoff; this condition
-	// is specifically for the silent case - nothing failed, it's just
-	// waiting, potentially forever, on a guard with no remaining way to
-	// clear itself from spec.
-	if !allDone && firstErr == nil {
+	// Deletion sets no section conditions, so this is the only place on the
+	// CR that says what it is waiting on, a failing section included.
+	if len(blocked) > 0 {
 		status.SetDeletionBlocked(&cr.Status.Conditions, cr.Generation, blocked)
 	}
 
 	return allDone, firstErr
+}
+
+// reportDeletionError records a Warning for a section that failed during
+// deletion, and returns the line DeletionBlocked lists it with.
+func reportDeletionError(r *AppDependenciesReconciler, cr *depsv1alpha1.AppDependencies, section string, err error) string {
+	line := fmt.Sprintf("%s: %s", section, status.StripRequestIDs(err.Error()))
+	reason := sectionErrorReason(err)
+	if recordEvent := eventRecorderFor(r, cr); recordEvent != nil && !reasons.EmitsOwnEvent(reason) {
+		recordEvent("Warning", reason, line)
+	}
+	return line
+}
+
+// sectionErrorReason is the condition reason a section's error is reported
+// with.
+func sectionErrorReason(err error) string {
+	var reconcileErr *cloudctlaws.ReconcileError
+	switch {
+	case errors.As(err, &reconcileErr) && reconcileErr.Reason != "":
+		return reconcileErr.Reason
+	case cloudctlaws.IsPermissionDenied(err):
+		return reasons.PermissionDenied
+	case cloudctlaws.IsEndpointUnreachable(err):
+		return reasons.EndpointUnreachable
+	case isRetryable(err):
+		return reasons.TransientError
+	}
+	return reasons.Error
+}
+
+// patchRefusal writes the status a pass stopped with before any section ran.
+func patchRefusal(ctx context.Context, r *AppDependenciesReconciler, cr, original *depsv1alpha1.AppDependencies) error {
+	ctx, cancel := statusWriteContext(ctx)
+	defer cancel()
+	return r.Status().Patch(ctx, cr, statusPatch(original, cr))
 }
 
 func setSectionCondition(ctx context.Context, cr *depsv1alpha1.AppDependencies, conditionType string, err error, recordEvent status.EventRecorder) {
@@ -350,18 +385,7 @@ func setSectionCondition(ctx context.Context, cr *depsv1alpha1.AppDependencies, 
 		return
 	}
 
-	reason := reasons.Error
-	var reconcileErr *cloudctlaws.ReconcileError
-	switch {
-	case errors.As(err, &reconcileErr) && reconcileErr.Reason != "":
-		reason = reconcileErr.Reason
-	case cloudctlaws.IsPermissionDenied(err):
-		reason = reasons.PermissionDenied
-	case cloudctlaws.IsEndpointUnreachable(err):
-		reason = reasons.EndpointUnreachable
-	case isRetryable(err):
-		reason = reasons.TransientError
-	}
+	reason := sectionErrorReason(err)
 
 	// The log keeps the full error; the condition and event get it without
 	// AWS request IDs, which would make every pass look like a change.
@@ -520,7 +544,7 @@ func refuseOtherRegion(ctx context.Context, r *AppDependenciesReconciler, cr, or
 					entry.Type, entry.Name, other, region, other),
 				Reason: reasons.RegionChanged,
 			}, eventRecorderFor(r, cr))
-			return true, r.Status().Patch(ctx, cr, statusPatch(original, cr))
+			return true, patchRefusal(ctx, r, cr, original)
 		}
 	}
 	return false, nil
