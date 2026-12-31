@@ -137,21 +137,26 @@ test-integration: setup-test-integration ## Run integration tests against a loca
 cleanup-test-integration: ## Tear down the LocalStack container used for integration tests
 	@$(CONTAINER_TOOL) rm -f $(LOCALSTACK_CONTAINER) >/dev/null 2>&1 || true
 
-# AWS Emulator runs the tests LocalStack can't: KMS and CloudWatch alarms, plus
-# the integration tests as a second opinion. It has no network, and the tests
+# AWS Emulator runs the live tests of every service but SNS, which LocalStack
+# can't serve or a fake can't judge, plus the integration tests as a second
+# opinion. It has no network, and the tests
 # share its network namespace, so nothing can reach AWS. Its package is pinned
 # by version and checksum (see hack/aws-emulator.Dockerfile). SNS stays on
-# LocalStack until https://github.com/aws/aws-emulator/issues/459 is fixed.
-EMULATOR_VERSION ?= 1.0.665
-EMULATOR_SHA256_x86_64 ?= 1ec6a814d7f6871089573a1133467d876061997f81f233a1ca44c088c026ac40
-EMULATOR_SHA256_aarch64 ?= 790a1e98c892da6e959aaf69c64221a656e1ae14bb2567427396594bf05a1934
+# LocalStack until https://github.com/aws/aws-emulator/issues/459 and
+# https://github.com/aws/aws-emulator/issues/858 are fixed.
+EMULATOR_VERSION ?= 1.0.1528
+EMULATOR_SHA256_x86_64 ?= a22649e80dce6774f86f569564da13f235d8ed04464d5354fe9825a7f6e39af3
+EMULATOR_SHA256_aarch64 ?= 9ff42dca922e9bb78b98646deda6f9cee062349e4d9965d1dc5a181655c3d031
 EMULATOR_ARCH ?= $(subst arm64,aarch64,$(shell uname -m))
 EMULATOR_IMAGE ?= cloudctl-aws-emulator:$(EMULATOR_VERSION)
 EMULATOR_CONTAINER ?= cloudctl-operator-test-emulator
-EMULATOR_GO_IMAGE ?= golang:1.27.5@sha256:69a66737734b5ce5a8fd0d5f4a6f2cfa052d4c5771d9617947b0603680551deb
+EMULATOR_GO_IMAGE ?= golang:1.27.5@sha256:3e9fdd830830e9c6005d172aefd8a14aa1fd193c9975c6cb244b7810173f6d1a
 EMULATOR_INTEGRATION_PACKAGES ?= ./internal/resources/sqs/... ./internal/resources/s3/... ./internal/resources/dynamodb/... ./internal/resources/iam/...
-EMULATOR_LIVE_PACKAGES ?= ./internal/resources/kms/... ./internal/resources/alarms/...
-EMULATOR_LIVE_SKIP ?= TestLive_AlarmReachesAnEncryptedTopic
+EMULATOR_LIVE_PACKAGES ?= ./internal/aws/... ./internal/resources/kms/... ./internal/resources/alarms/... \
+	./internal/resources/iam/... ./internal/resources/s3/... ./internal/resources/sqs/... \
+	./internal/resources/dynamodb/... ./internal/resources/rds/...
+# Each needs SNS to deliver.
+EMULATOR_LIVE_SKIP ?= TestLive_AlarmReachesAnEncryptedTopic|TestLive_EnsureSubscriptions_DeliversIntoAQueueEncryptedWithTheSharedKey|TestLive_EnsureSubscriptions_DeliversThroughATopicAndQueueThatRefuseHTTP
 EMULATOR_GO = $(CONTAINER_TOOL) run --rm --cap-drop=ALL --security-opt no-new-privileges \
 	-v "$(CURDIR)":/src:ro -v cloudctl-test-gomod:/go/pkg/mod -v cloudctl-test-gocache:/root/.cache/go-build \
 	-w /src -e GOFLAGS=-buildvcs=false -e GOTOOLCHAIN=local
@@ -160,7 +165,7 @@ EMULATOR_GO = $(CONTAINER_TOOL) run --rm --cap-drop=ALL --security-opt no-new-pr
 # the test containers run as root with no capabilities, which on Linux can't
 # read another user's 0600 file.
 .PHONY: test-emulator
-test-emulator: ## Run the integration tests, and the KMS and alarm live tests, against AWS Emulator with no network access
+test-emulator: ## Run the integration tests, and the live tests of every service but SNS, against AWS Emulator with no network access
 	$(CONTAINER_TOOL) build -q -f hack/aws-emulator.Dockerfile -t $(EMULATOR_IMAGE) \
 		--build-arg PACKAGE=aws-emulator-$(EMULATOR_VERSION)-1-$(EMULATOR_ARCH).rpm \
 		--build-arg PACKAGE_SHA256=$(EMULATOR_SHA256_$(EMULATOR_ARCH)) hack
@@ -176,8 +181,8 @@ test-emulator: ## Run the integration tests, and the KMS and alarm live tests, a
 	$$run -e SSL_CERT_FILE=/ca.pem -e LOCALSTACK_ENDPOINT=https://127.0.0.1:9297 \
 		$(EMULATOR_GO_IMAGE) go test -tags=integration -count=1 $(EMULATOR_INTEGRATION_PACKAGES); \
 	$$run -e AWS_ENDPOINT_URL=https://127.0.0.1:9297 -e AWS_CA_BUNDLE=/ca.pem -e AWS_REGION=us-east-1 \
-		-e AWS_ACCESS_KEY_ID=test -e AWS_SECRET_ACCESS_KEY=test -e AWS_EC2_METADATA_DISABLED=true \
-		$(EMULATOR_GO_IMAGE) go test -tags=live -count=1 -run TestLive -skip '$(EMULATOR_LIVE_SKIP)' $(EMULATOR_LIVE_PACKAGES)
+		-e AWS_ACCESS_KEY_ID=test -e AWS_SECRET_ACCESS_KEY=test -e AWS_EC2_METADATA_DISABLED=true -e SSL_CERT_FILE=/ca.pem \
+		$(EMULATOR_GO_IMAGE) go test -tags=live -count=1 -timeout 20m -run TestLive -skip '$(EMULATOR_LIVE_SKIP)' $(EMULATOR_LIVE_PACKAGES)
 
 # Live tests run the real AWS SDK against a real AWS account instead of
 # LocalStack - see docs/testing.md for why this tier exists on top of the

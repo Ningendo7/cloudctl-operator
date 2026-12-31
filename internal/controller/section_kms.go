@@ -311,7 +311,7 @@ func refuseLegacyKMSKeyRef(ctx context.Context, r *AppDependenciesReconciler, cr
 		Reason: reasons.LegacyKMSKeyRef,
 	}, eventRecorderFor(r, cr))
 	// A spec edit bumps the generation and triggers the next reconcile.
-	return true, r.Status().Patch(ctx, cr, statusPatch(original, cr))
+	return true, patchRefusal(ctx, r, cr, original)
 }
 
 // legacyKMSKeyRefPath names the first resource whose encryption still has the

@@ -22,6 +22,8 @@ import (
 	"fmt"
 	"strings"
 
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
+
 	depsv1alpha1 "github.com/Ningendo7/cloudctl-operator/api/v1alpha1"
 	cloudctlaws "github.com/Ningendo7/cloudctl-operator/internal/aws"
 	"github.com/Ningendo7/cloudctl-operator/internal/reasons"
@@ -130,7 +132,7 @@ func refuseOtherCluster(ctx context.Context, r *AppDependenciesReconciler, cr, o
 			recorded, cloudctlaws.Cluster(), cloudctlaws.AdoptFromUIDAnnotation, recorded, cr.UID),
 		Reason: reasons.ClusterChanged,
 	}, eventRecorderFor(r, cr))
-	return true, r.Status().Patch(ctx, cr, statusPatch(original, cr))
+	return true, patchRefusal(ctx, r, cr, original)
 }
 
 // refuseOtherDeployment stops a CR whose resources were named under another
@@ -147,7 +149,7 @@ func refuseOtherDeployment(ctx context.Context, r *AppDependenciesReconciler, cr
 			"since its names would point at new resources", cr.Status.Deployment, ours),
 		Reason: reasons.DeploymentChanged,
 	}, eventRecorderFor(r, cr))
-	return true, r.Status().Patch(ctx, cr, statusPatch(original, cr))
+	return true, patchRefusal(ctx, r, cr, original)
 }
 
 // refuseTamperedLedger stops a pass before it reaches AWS when the ledger
@@ -161,13 +163,14 @@ func refuseTamperedLedger(ctx context.Context, r *AppDependenciesReconciler, cr,
 		if err != nil {
 			break
 		}
-		err = r.verifyChosenID(ctx, cr, entry)
+		if err = r.verifyChosenID(ctx, cr, entry); err != nil {
+			if _, tampered := errors.AsType[*cloudctlaws.LedgerMismatchError](err); !tampered {
+				return false, reportLedgerCheckError(ctx, r, cr, original, entry, err)
+			}
+		}
 	}
 	if err == nil {
 		return false, nil
-	}
-	if _, tampered := errors.AsType[*cloudctlaws.LedgerMismatchError](err); !tampered {
-		return false, err
 	}
 	mismatch, _ := errors.AsType[*cloudctlaws.LedgerMismatchError](err)
 	section := sectionForEntryType(mismatch.Type)
@@ -175,7 +178,31 @@ func refuseTamperedLedger(ctx context.Context, r *AppDependenciesReconciler, cr,
 		Err:    fmt.Errorf("%w; nothing is reconciled until it is corrected", err),
 		Reason: reasons.LedgerTampered,
 	}, eventRecorderFor(r, cr))
-	return true, r.Status().Patch(ctx, cr, statusPatch(original, cr))
+	return true, patchRefusal(ctx, r, cr, original)
+}
+
+// reportLedgerCheckError puts a failed read of an entry's tags on the CR, as a
+// section's error would be: nothing else in the pass runs to report it, and
+// the CR would keep its last conditions. It returns err, for the pass to be
+// retried as any section error is.
+func reportLedgerCheckError(
+	ctx context.Context,
+	r *AppDependenciesReconciler,
+	cr, original *depsv1alpha1.AppDependencies,
+	entry depsv1alpha1.ManagedResource,
+	err error,
+) error {
+	err = fmt.Errorf("checking the tags of %s %q in the ledger: %w", entry.Type, entry.Name, err)
+	section := sectionForEntryType(entry.Type)
+	if cr.DeletionTimestamp != nil {
+		status.SetDeletionBlocked(&cr.Status.Conditions, cr.Generation, []string{reportDeletionError(r, cr, section, err)})
+	} else {
+		setSectionCondition(ctx, cr, section, err, eventRecorderFor(r, cr))
+	}
+	if patchErr := patchRefusal(ctx, r, cr, original); patchErr != nil {
+		logf.FromContext(ctx).Error(patchErr, "Failed to update status")
+	}
+	return err
 }
 
 // ownedBy reads the tags of a resource whose ID AWS chose, which its ARN can't

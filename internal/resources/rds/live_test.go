@@ -24,7 +24,8 @@ limitations under the License.
 // Needs a pre-existing DB subnet group - this operator never creates one
 // itself (reference-only, by design), so this test can't either. Set
 // RDS_LIVE_TEST_SUBNET_GROUP to a real subnet group name in the account
-// these credentials resolve to; the test skips cleanly if it's unset.
+// these credentials resolve to; the test skips cleanly if it's unset, except
+// against an emulator (AWS_ENDPOINT_URL), where it builds one.
 //
 // RDS_LIVE_TEST_KMS_KEY_ARN is optional: the ARN of an existing, enabled
 // KMS key to encrypt the instance with, which also exercises the shared-key
@@ -81,11 +82,43 @@ func skipUnlessLiveAWSCredentials(t *testing.T) aws.Config {
 	return cfg
 }
 
-func liveSubnetGroupName(t *testing.T) string {
+func liveSubnetGroupName(t *testing.T, cfg aws.Config) string {
 	t.Helper()
 	name := os.Getenv("RDS_LIVE_TEST_SUBNET_GROUP")
-	if name == "" {
+	if name != "" {
+		return name
+	}
+	if os.Getenv("AWS_ENDPOINT_URL") == "" {
 		t.Skip("RDS_LIVE_TEST_SUBNET_GROUP not set, skipping live RDS test")
+	}
+	return emulatorSubnetGroup(t, cfg)
+}
+
+// emulatorSubnetGroup builds the VPC, subnets and DB subnet group an
+// emulator starts without, which in an AWS account are left to its owner.
+func emulatorSubnetGroup(t *testing.T, cfg aws.Config) string {
+	t.Helper()
+	ctx := context.Background()
+	ec2Client, rdsClient := ec2.NewFromConfig(cfg), rds.NewFromConfig(cfg)
+	vpc, err := ec2Client.CreateVpc(ctx, &ec2.CreateVpcInput{CidrBlock: aws.String("10.0.0.0/16")})
+	if err != nil {
+		t.Fatalf("CreateVpc() error = %v", err)
+	}
+	subnets := make([]string, 0, 2)
+	for i, zone := range []string{"a", "b"} {
+		subnet, err := ec2Client.CreateSubnet(ctx, &ec2.CreateSubnetInput{
+			VpcId: vpc.Vpc.VpcId, CidrBlock: aws.String(fmt.Sprintf("10.0.%d.0/24", i+1)), AvailabilityZone: aws.String(cfg.Region + zone),
+		})
+		if err != nil {
+			t.Fatalf("CreateSubnet() error = %v", err)
+		}
+		subnets = append(subnets, aws.ToString(subnet.Subnet.SubnetId))
+	}
+	name := liveUniqueSuffix(t) + "-subnets"
+	if _, err := rdsClient.CreateDBSubnetGroup(ctx, &rds.CreateDBSubnetGroupInput{
+		DBSubnetGroupName: &name, DBSubnetGroupDescription: aws.String("cloudctl-operator live test"), SubnetIds: subnets,
+	}); err != nil {
+		t.Fatalf("CreateDBSubnetGroup() error = %v", err)
 	}
 	return name
 }
@@ -190,7 +223,7 @@ func waitForSnapshotStatus(t *testing.T, rdsClient *rds.Client, snapshotID, want
 //nolint:gocyclo // one sequential lifecycle against real AWS; each step depends on the one before it, so it cannot be split into independent tests
 func TestLive_Ensure_FullInstanceLifecycle(t *testing.T) {
 	cfg := skipUnlessLiveAWSCredentials(t)
-	subnetGroup := liveSubnetGroupName(t)
+	subnetGroup := liveSubnetGroupName(t, cfg)
 	ctx := context.Background()
 
 	writes := &lifecycletest.WriteRecorder{}
@@ -381,6 +414,11 @@ func TestLive_Ensure_FullInstanceLifecycle(t *testing.T) {
 	})
 
 	t.Run("tag copying is restored and the storage ceiling is applied", func(t *testing.T) {
+		if endpoint := os.Getenv("AWS_ENDPOINT_URL"); endpoint != "" {
+			// AWS Emulator holds both settings for the maintenance window,
+			// where AWS applies them at once.
+			t.Skipf("AWS calls go to %s; these settings apply at once only in AWS itself", endpoint)
+		}
 		// These settings apply without the instance leaving "available", so
 		// the checks poll for the value rather than for a status change.
 		reconcile := func(step string) {
@@ -512,6 +550,63 @@ func TestLive_Ensure_FullInstanceLifecycle(t *testing.T) {
 			if hasIngressFrom(t, ec2Client, dedicatedGroupID, id) {
 				t.Errorf("expected the real ingress rule for %s to be revoked once sharedWith was cleared", id)
 			}
+		}
+	})
+
+	// A consumer's group can't be deleted while the instance's rule names it,
+	// so an instance let go must take every rule with it.
+	t.Run("a released instance lets no consumer in", func(t *testing.T) {
+		if consumerGroupID == "" {
+			t.Skip("needs the consumer group the ingress step creates")
+		}
+		dedicatedGroupID := SecurityGroupIDFromARN(mustSecurityGroupARN(t, ec2Client, ctx, namespace, crName, resourceName, subnetGroup))
+		spec.Resources[0].DeletionPolicy = depsv1alpha1.DeletionPolicyRetain
+		spec.Resources[0].SharedWith = []depsv1alpha1.SharedWithEntry{{Namespace: namespace, Name: crName + "-consumer1"}}
+		if ledger, err = Ensure(ctx, rdsClient, kmsClient, ec2Client, k8sClient, namespace, crName, "uid-1", region, accountID, spec, ledger, nil, nil); err != nil {
+			t.Fatalf("Ensure() (grant) error = %v", err)
+		}
+		if !hasIngressFrom(t, ec2Client, dedicatedGroupID, consumerGroupID) {
+			t.Fatalf("setup: no ingress rule for consumer group %s", consumerGroupID)
+		}
+		if _, err := ec2Client.DeleteSecurityGroup(ctx, &ec2.DeleteSecurityGroupInput{GroupId: &consumerGroupID}); !isDependencyViolation(err) {
+			t.Fatalf("deleting a consumer group the instance's rule names: error = %v, want DependencyViolation", err)
+		}
+
+		ledger, _, err = Cleanup(ctx, rdsClient, ec2Client, namespace, crName, "uid-1", nil, ledger, false, nil)
+		if err != nil {
+			t.Fatalf("Cleanup() (let go) error = %v", err)
+		}
+		if released, _ := status.FindManagedResource(ledger, resourceType, resourceName); released.State != depsv1alpha1.ManagedResourceStateRelinquished {
+			t.Fatalf("instance entry = %+v, want it let go", released)
+		}
+		if hasIngressFrom(t, ec2Client, dedicatedGroupID, consumerGroupID) {
+			t.Error("the instance let go still lets the consumer in")
+		}
+		if _, found, err := lookupInstance(ctx, rdsClient, instanceID); err != nil || !found {
+			t.Fatalf("the retained instance is gone (found %v, error %v)", found, err)
+		}
+		var deleteErr error
+		for deadline := time.Now().Add(2 * time.Minute); time.Now().Before(deadline); time.Sleep(10 * time.Second) {
+			if _, deleteErr = ec2Client.DeleteSecurityGroup(ctx, &ec2.DeleteSecurityGroupInput{GroupId: &consumerGroupID}); !isDependencyViolation(deleteErr) {
+				break
+			}
+		}
+		if deleteErr != nil {
+			t.Errorf("the consumer group could not be deleted once the instance let it go: %v", deleteErr)
+		} else {
+			consumerGroupID = ""
+		}
+
+		// Taken back, for the steps after this one.
+		spec.Resources[0].SharedWith = nil
+		spec.Resources[0].Adopt = true
+		if ledger, err = Ensure(ctx, rdsClient, kmsClient, ec2Client, k8sClient, namespace, crName, "uid-1", region, accountID, spec, ledger, nil, nil); err != nil {
+			t.Fatalf("Ensure() (take back) error = %v", err)
+		}
+		spec.Resources[0].Adopt = false
+		spec.Resources[0].DeletionPolicy = depsv1alpha1.DeletionPolicyDelete
+		if back, _ := status.FindManagedResource(ledger, resourceType, resourceName); back.State != depsv1alpha1.ManagedResourceStateVerified {
+			t.Fatalf("instance entry after taking it back = %+v, want Verified", back)
 		}
 	})
 
@@ -969,7 +1064,7 @@ func TestLive_Ensure_ClassifiesRealInvalidParameterAsNotRetryable(t *testing.T) 
 // it over when told which.
 func TestLive_FindOrCreateSecurityGroup_TakesOverFromAPreviousUID(t *testing.T) {
 	cfg := skipUnlessLiveAWSCredentials(t)
-	subnetGroup := liveSubnetGroupName(t)
+	subnetGroup := liveSubnetGroupName(t, cfg)
 	ctx := context.Background()
 	rdsClient := rds.NewFromConfig(cfg)
 	ec2Client := ec2.NewFromConfig(cfg)

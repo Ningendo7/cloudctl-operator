@@ -155,7 +155,7 @@ func (r *AppDependenciesReconciler) reconcileNormal(ctx context.Context, cr *dep
 		return ctrl.Result{}, err
 	}
 	if refused, err := refuseLedger(ctx, r, cr, original); err != nil {
-		return ctrl.Result{}, err
+		return r.failedPass(ctx, cr, err, start)
 	} else if refused {
 		return ctrl.Result{RequeueAfter: jitteredDriftRequeue()}, nil
 	}
@@ -198,18 +198,10 @@ func (r *AppDependenciesReconciler) reconcileNormal(ctx context.Context, cr *dep
 		}
 	}
 
-	key := client.ObjectKeyFromObject(cr)
 	if err != nil {
-		if isRetryable(err) {
-			delay := r.retryDelay(key, err)
-			log.Info("Reconcile hit a transient error, requeuing", "error", err.Error(), "requeueAfter", delay, "failures", r.transientBackoffLimiter().NumRequeues(reconcile.Request{NamespacedName: key}), "duration", time.Since(start))
-			return ctrl.Result{RequeueAfter: delay}, nil
-		}
-		r.resetTransientBackoff(key)
-		log.Error(err, "Reconcile failed", "duration", time.Since(start))
-		return ctrl.Result{}, err
+		return r.failedPass(ctx, cr, err, start)
 	}
-	r.resetTransientBackoff(key)
+	r.resetTransientBackoff(client.ObjectKeyFromObject(cr))
 
 	requeueAfter := jitteredDriftRequeue()
 	log.V(1).Info("Reconcile succeeded", "requeueAfter", requeueAfter, "duration", time.Since(start))
@@ -231,7 +223,7 @@ func (r *AppDependenciesReconciler) reconcileDelete(ctx context.Context, cr *dep
 	}
 
 	if refused, err := refuseLedger(ctx, r, cr, original); err != nil {
-		return ctrl.Result{}, err
+		return r.failedDeletionPass(ctx, cr, err, start)
 	} else if refused {
 		return ctrl.Result{RequeueAfter: jitteredDriftRequeue()}, nil
 	}
@@ -252,18 +244,10 @@ func (r *AppDependenciesReconciler) reconcileDelete(ctx context.Context, cr *dep
 		}
 	}
 
-	key := client.ObjectKeyFromObject(cr)
 	if err != nil {
-		if isRetryable(err) {
-			delay := r.transientDelay(key)
-			log.Info("Deletion reconcile hit a transient error, requeuing", "error", err.Error(), "requeueAfter", delay, "duration", time.Since(start))
-			return ctrl.Result{RequeueAfter: delay}, nil
-		}
-		r.resetTransientBackoff(key)
-		log.Error(err, "Deletion reconcile failed", "duration", time.Since(start))
-		return ctrl.Result{}, err
+		return r.failedDeletionPass(ctx, cr, err, start)
 	}
-	r.resetTransientBackoff(key)
+	r.resetTransientBackoff(client.ObjectKeyFromObject(cr))
 
 	if !done {
 		requeueAfter := jitteredDriftRequeue()
@@ -277,6 +261,35 @@ func (r *AppDependenciesReconciler) reconcileDelete(ctx context.Context, cr *dep
 	}
 	log.Info("Deletion reconcile succeeded, finalizer removed", "duration", time.Since(start))
 	return ctrl.Result{}, nil
+}
+
+// failedPass requeues a pass that failed: a retryable error at the transient
+// pace, anything else through controller-runtime's own backoff.
+func (r *AppDependenciesReconciler) failedPass(ctx context.Context, cr *depsv1alpha1.AppDependencies, err error, start time.Time) (ctrl.Result, error) {
+	log := logf.FromContext(ctx)
+	key := client.ObjectKeyFromObject(cr)
+	if isRetryable(err) {
+		delay := r.retryDelay(key, err)
+		log.Info("Reconcile hit a transient error, requeuing", "error", err.Error(), "requeueAfter", delay, "failures", r.transientBackoffLimiter().NumRequeues(reconcile.Request{NamespacedName: key}), "duration", time.Since(start))
+		return ctrl.Result{RequeueAfter: delay}, nil
+	}
+	r.resetTransientBackoff(key)
+	log.Error(err, "Reconcile failed", "duration", time.Since(start))
+	return ctrl.Result{}, err
+}
+
+// failedDeletionPass is failedPass for a CR being deleted.
+func (r *AppDependenciesReconciler) failedDeletionPass(ctx context.Context, cr *depsv1alpha1.AppDependencies, err error, start time.Time) (ctrl.Result, error) {
+	log := logf.FromContext(ctx)
+	key := client.ObjectKeyFromObject(cr)
+	if isRetryable(err) {
+		delay := r.transientDelay(key)
+		log.Info("Deletion reconcile hit a transient error, requeuing", "error", err.Error(), "requeueAfter", delay, "duration", time.Since(start))
+		return ctrl.Result{RequeueAfter: delay}, nil
+	}
+	r.resetTransientBackoff(key)
+	log.Error(err, "Deletion reconcile failed", "duration", time.Since(start))
+	return ctrl.Result{}, err
 }
 
 // SetupWithManager sets up the controller with the Manager.
