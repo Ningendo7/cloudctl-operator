@@ -66,10 +66,11 @@ const masterUsername = "cloudctl_admin"
 
 // Values this package matches against AWS responses and inputs.
 const (
-	statusAvailable = "available"
-	statusCreating  = "creating"
-	statusFailed    = "failed"
-	enginePostgres  = "postgres"
+	statusAvailable   = "available"
+	statusCreating    = "creating"
+	statusFailed      = "failed"
+	statusStorageFull = "storage-full"
+	enginePostgres    = "postgres"
 
 	errCodeDependencyViolation        = "DependencyViolation"
 	errCodeInvalidDBInstanceState     = "InvalidDBInstanceState"
@@ -206,12 +207,20 @@ func (e *ensurer) ensureResource(ctx context.Context, r depsv1alpha1.RDSInstance
 
 	// Consumers no longer shared with lose their rules whatever happens next.
 	// New ones are let in only once the instance is known to be this CR's.
-	ingress, err := planIngress(ctx, e.k8sClient, group.id, group.ingress, r.Engine, e.namespace, e.crName, r.Name, r.SharedWith)
+	port := portUnknown
+	instance, found, lookupErr := lookupInstance(ctx, e.awsClient, instanceIdentifier(e.namespace, e.crName, r.Name))
+	if lookupErr == nil {
+		port = listenerPort(instance, found, r.Engine)
+	}
+	ingress, err := planIngress(ctx, e.k8sClient, group.id, group.ingress, port, e.namespace, e.crName, r.Name, r.SharedWith)
 	if err == nil {
-		err = ingress.revoke(ctx, e.ec2Client)
+		err = ingress.revoke(ctx, e.ec2Client, e.recordEvent)
 	}
 	if err != nil {
 		return ledger, fmt.Errorf("instance %q: security group: %w", r.Name, err)
+	}
+	if lookupErr != nil {
+		return ledger, fmt.Errorf("instance %q: %w", r.Name, lookupErr)
 	}
 
 	opts := optionsFor(r, group.arn)
@@ -262,7 +271,7 @@ func (e *ensurer) holdUnauthorized(ctx context.Context, r depsv1alpha1.RDSInstan
 		return notAuthorized
 	}
 	recordedSG, _ := status.FindManagedResource(ledger, podNetworkIdentityResourceType, instanceSecurityGroupLedgerName(r.Name))
-	if err := narrowInstanceIngress(ctx, e.ec2Client, e.k8sClient, e.namespace, e.crName, e.crUID, r.Name, r.Engine, r.SharedWith, recordedSG.ARN); err != nil {
+	if err := narrowInstanceIngress(ctx, e.ec2Client, e.k8sClient, e.namespace, e.crName, e.crUID, r.Name, r.SharedWith, recordedSG.ARN); err != nil {
 		return errors.Join(notAuthorized, fmt.Errorf("instance %q: narrowing network access: %w", r.Name, err))
 	}
 	return notAuthorized
@@ -412,6 +421,9 @@ func ensureInstanceObserving(
 	if err := checkTrackedImmutables(instance, instanceID, opts, existingBeforeCheck, existingBeforeCheckFound); err != nil {
 		return ledger, err
 	}
+	if instanceStatus == statusStorageFull {
+		return ledger, growFullStorage(ctx, awsClient, instanceID, instanceARN, instance, opts, recordEvent)
+	}
 
 	servingOnly, err := checkInstanceStatus(instanceID, instanceStatus)
 	if err != nil {
@@ -513,6 +525,54 @@ func checkInstanceStatus(instanceID, instanceStatus string) (servingOnly bool, e
 			Reason:    reasons.InstanceStatus(instanceStatus),
 		}
 	}
+}
+
+// listenerPort is the port the instance listens on, so the rules open the port
+// consumers are told to connect to. An adopted instance may use any port.
+func listenerPort(instance types.DBInstance, found bool, engine string) int32 {
+	if found && instance.Endpoint != nil && aws.ToInt32(instance.Endpoint.Port) > 0 {
+		return *instance.Endpoint.Port
+	}
+	return enginePort(engine)
+}
+
+// growFullStorage sends the one change that gets an instance out of
+// storage-full, more storage, and sends it at once: in the maintenance window
+// would leave the database refusing writes until then. Nothing else is
+// changed while it is full. The instance stays not ready until AWS reports
+// another status.
+func growFullStorage(ctx context.Context, awsClient rdsAPI, instanceID, instanceARN string, instance types.DBInstance, opts instanceOptions, recordEvent status.EventRecorder) error {
+	full := func(err error) error {
+		return &cloudctlaws.ReconcileError{Err: err, Retryable: true, Reason: reasons.InstanceStatus(statusStorageFull)}
+	}
+	actual := aws.ToInt32(instance.AllocatedStorage)
+	target := opts.allocatedStorage
+	// A larger increase already waiting for the maintenance window is applied
+	// as it is, never lowered.
+	pending := instance.PendingModifiedValues
+	if pending != nil && aws.ToInt32(pending.AllocatedStorage) > target {
+		target = *pending.AllocatedStorage
+	}
+	if target <= actual {
+		return full(fmt.Errorf("instance %q is storage-full: raise allocatedStorage above %d GiB to grow it", instanceID, actual))
+	}
+	modify := &rds.ModifyDBInstanceInput{
+		DBInstanceIdentifier: &instanceID,
+		AllocatedStorage:     &target,
+		ApplyImmediately:     aws.Bool(true),
+	}
+	withProvisionedIops(modify, instance)
+	if _, err := awsClient.ModifyDBInstance(ctx, modify); err != nil {
+		return wrapAWSError(err, fmt.Sprintf("growing the storage of storage-full instance %q", instanceID))
+	}
+	if recordEvent != nil {
+		msg := fmt.Sprintf("RDS instance %s is storage-full; growing its storage from %d to %d GiB now", instanceARN, actual, target)
+		if pending != nil {
+			msg += ", which also applies its other pending changes now"
+		}
+		recordEvent("Warning", "StorageFullGrowing", msg)
+	}
+	return full(fmt.Errorf("instance %q is storage-full; growing its storage to %d GiB", instanceID, target))
 }
 
 // warnIfPublic reports a publicly accessible instance. Reported, not
@@ -664,11 +724,16 @@ func reconcileStorage(modify *rds.ModifyDBInstanceInput, instance types.DBInstan
 		return false
 	}
 	modify.AllocatedStorage = &opts.allocatedStorage
-	// Provisioned-IOPS volumes require Iops alongside a storage change.
+	withProvisionedIops(modify, instance)
+	return true
+}
+
+// withProvisionedIops adds the instance's Iops, which a provisioned-IOPS
+// volume requires alongside a storage change.
+func withProvisionedIops(modify *rds.ModifyDBInstanceInput, instance types.DBInstance) {
 	if st := aws.ToString(instance.StorageType); (st == "io1" || st == "io2") && instance.Iops != nil {
 		modify.Iops = instance.Iops
 	}
-	return true
 }
 
 // reconcileEngineVersion asks for a newer engine version, refusing a major

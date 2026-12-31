@@ -646,8 +646,9 @@ func (f *fakeEC2) RevokeSecurityGroupIngress(_ context.Context, in *ec2.RevokeSe
 		for _, pair := range perm.UserIdGroupPairs {
 			found := false
 			filtered := g.ingress[:0]
+			// As in AWS, only a rule on exactly this port matches.
 			for _, existing := range g.ingress {
-				if existing.sourceGroupID == *pair.GroupId {
+				if existing.sourceGroupID == *pair.GroupId && existing.fromPort == *perm.FromPort && existing.toPort == *perm.ToPort {
 					found = true
 					continue
 				}

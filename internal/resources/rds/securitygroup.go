@@ -54,15 +54,18 @@ const podNetworkIdentityResourceType = SecurityGroupResourceType
 const SecurityGroupResourceType = "ec2-securitygroup"
 const podNetworkIdentityLedgerName = "pod-network-identity"
 
-// enginePort maps a declared engine to its standard listener port -
-// needed to scope the ingress rule to exactly the port the database
-// actually listens on, not a wide-open range.
+// enginePort is the engine's default port, the one CreateDBInstance gives an
+// instance when none is named.
 func enginePort(engine string) int32 {
 	if engine == enginePostgres {
 		return 5432
 	}
 	return 3306 // mysql, mariadb
 }
+
+// portUnknown is the port of an instance that couldn't be read, and is only
+// revoked with: a failed read must not keep a consumer in.
+const portUnknown int32 = 0
 
 // narrowInstanceIngress removes the rules of consumers that are no longer
 // shared with, and adds nothing, so it can only ever reduce access. It does
@@ -72,7 +75,7 @@ func narrowInstanceIngress(
 	ctx context.Context,
 	ec2Client cloudctlaws.EC2Client,
 	k8sClient client.Client,
-	namespace, crName, crUID, resourceName, engine string,
+	namespace, crName, crUID, resourceName string,
 	sharedWith []depsv1alpha1.SharedWithEntry,
 	recordedARN string,
 ) error {
@@ -80,12 +83,12 @@ func narrowInstanceIngress(
 	if !ok {
 		return nil
 	}
-	return reconcileIngress(ctx, ec2Client, k8sClient, aws.ToString(known.GroupId), known.IpPermissions, engine, namespace, crName, resourceName, sharedWith, true)
+	return reconcileIngress(ctx, ec2Client, k8sClient, aws.ToString(known.GroupId), known.IpPermissions, portUnknown, namespace, crName, resourceName, sharedWith, true)
 }
 
 // revokeAllIngress removes every consumer rule from the group, when it is
 // still this CR's. A group that is gone has none left.
-func revokeAllIngress(ctx context.Context, ec2Client cloudctlaws.EC2Client, namespace, crName, crUID, groupARN, engine string) error {
+func revokeAllIngress(ctx context.Context, ec2Client cloudctlaws.EC2Client, namespace, crName, crUID, groupARN string) error {
 	groupID := SecurityGroupIDFromARN(groupARN)
 	out, err := ec2Client.DescribeSecurityGroups(ctx, &ec2.DescribeSecurityGroupsInput{GroupIds: []string{groupID}})
 	if isGroupNotFound(err) {
@@ -97,7 +100,8 @@ func revokeAllIngress(ctx context.Context, ec2Client cloudctlaws.EC2Client, name
 	if len(out.SecurityGroups) == 0 || !cloudctlaws.IsOwnedBy(ec2TagsToMap(out.SecurityGroups[0].Tags), namespace, crName, crUID) {
 		return nil
 	}
-	return revokeStaleIngress(ctx, ec2Client, groupID, enginePort(engine), ingressGroups(out.SecurityGroups[0].IpPermissions, enginePort(engine)), nil)
+	plan := ingressPlan{groupID: groupID, have: ingressRules(out.SecurityGroups[0].IpPermissions)}
+	return plan.revoke(ctx, ec2Client, nil)
 }
 
 // securityGroupName is ResourceName for an EC2 security group, which may not
@@ -390,11 +394,12 @@ func reconcileIngress(
 	k8sClient client.Client,
 	groupID string,
 	current []types.IpPermission,
-	engine, ownerNamespace, ownerName, resourceName string,
+	port int32,
+	ownerNamespace, ownerName, resourceName string,
 	sharedWith []depsv1alpha1.SharedWithEntry,
 	revokeOnly bool,
 ) error {
-	plan, err := planIngress(ctx, k8sClient, groupID, current, engine, ownerNamespace, ownerName, resourceName, sharedWith)
+	plan, err := planIngress(ctx, k8sClient, groupID, current, port, ownerNamespace, ownerName, resourceName, sharedWith)
 	if err != nil {
 		return err
 	}
@@ -402,18 +407,20 @@ func reconcileIngress(
 	if !revokeOnly {
 		firstErr = plan.grant(ctx, ec2Client)
 	}
-	if err := plan.revoke(ctx, ec2Client); err != nil && firstErr == nil {
+	if err := plan.revoke(ctx, ec2Client, nil); err != nil && firstErr == nil {
 		firstErr = err
 	}
 	return firstErr
 }
 
-// ingressPlan is who a group should let in, against who it does.
+// ingressPlan is who a group should let in on port, against who it lets in on
+// each port now.
 type ingressPlan struct {
-	groupID       string
-	port          int32
-	have, desired map[string]bool
-	missing       []types.UserIdGroupPair
+	groupID string
+	port    int32
+	have    map[int32]map[string]bool
+	desired map[string]bool
+	missing []types.UserIdGroupPair
 }
 
 // planIngress resolves the consumers in sharedWith to their pod groups. A
@@ -423,11 +430,11 @@ func planIngress(
 	k8sClient client.Client,
 	groupID string,
 	current []types.IpPermission,
-	engine, ownerNamespace, ownerName, resourceName string,
+	port int32,
+	ownerNamespace, ownerName, resourceName string,
 	sharedWith []depsv1alpha1.SharedWithEntry,
 ) (ingressPlan, error) {
-	port := enginePort(engine)
-	plan := ingressPlan{groupID: groupID, port: port, have: ingressGroups(current, port), desired: map[string]bool{}}
+	plan := ingressPlan{groupID: groupID, port: port, have: ingressRules(current), desired: map[string]bool{}}
 	for _, consumer := range sharedWith {
 		consumerGroupARN, ok, err := consumerPodSecurityGroupARN(ctx, k8sClient, consumer.Namespace, consumer.Name,
 			depsv1alpha1.ConsumeRef{Namespace: ownerNamespace, Name: ownerName, ResourceName: resourceName})
@@ -441,7 +448,7 @@ func planIngress(
 			continue
 		}
 		consumerGroupID := SecurityGroupIDFromARN(consumerGroupARN)
-		if !plan.desired[consumerGroupID] && !plan.have[consumerGroupID] {
+		if !plan.desired[consumerGroupID] && !plan.have[port][consumerGroupID] {
 			plan.missing = append(plan.missing, types.UserIdGroupPair{GroupId: aws.String(consumerGroupID)})
 		}
 		plan.desired[consumerGroupID] = true
@@ -469,31 +476,56 @@ func (p ingressPlan) grant(ctx context.Context, ec2Client cloudctlaws.EC2Client)
 	return nil
 }
 
-// revoke removes the rules of the consumers no longer shared with.
-func (p ingressPlan) revoke(ctx context.Context, ec2Client cloudctlaws.EC2Client) error {
-	return revokeStaleIngress(ctx, ec2Client, p.groupID, p.port, p.have, p.desired)
+// revoke removes the rules of the consumers no longer shared with, and every
+// rule on a port the instance doesn't listen on: it reaches nothing, and it
+// keeps the consumer's group from being deleted. Such a rule may be someone
+// else's, so its removal is reported.
+func (p ingressPlan) revoke(ctx context.Context, ec2Client cloudctlaws.EC2Client, recordEvent status.EventRecorder) error {
+	var firstErr error
+	for _, port := range slices.Sorted(maps.Keys(p.have)) {
+		otherPort := p.port != portUnknown && port != p.port
+		keep := p.desired
+		if otherPort {
+			keep = nil
+		}
+		revoked, err := revokeStaleIngress(ctx, ec2Client, p.groupID, port, p.have[port], keep)
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+		if otherPort && len(revoked) > 0 && recordEvent != nil {
+			recordEvent("Warning", "IngressOnOtherPortRemoved", fmt.Sprintf(
+				"Removed ingress on port %d from %s in security group %s: the RDS instance listens on port %d, and the group is dedicated to it",
+				port, strings.Join(revoked, ", "), p.groupID, p.port))
+		}
+	}
+	return firstErr
 }
 
-// ingressGroups returns the groups the rules on port let in.
-func ingressGroups(current []types.IpPermission, port int32) map[string]bool {
-	have := map[string]bool{}
+// ingressRules returns, per port, the groups let in by rules shaped like the
+// ones this package writes: tcp on one port, naming a group. Anything else,
+// such as a CIDR or a port range, is left alone.
+func ingressRules(current []types.IpPermission) map[int32]map[string]bool {
+	have := map[int32]map[string]bool{}
 	for _, perm := range current {
-		if aws.ToInt32(perm.FromPort) != port || aws.ToInt32(perm.ToPort) != port {
+		if aws.ToString(perm.IpProtocol) != "tcp" || perm.FromPort == nil || aws.ToInt32(perm.ToPort) != *perm.FromPort {
 			continue
 		}
 		for _, pair := range perm.UserIdGroupPairs {
-			if pair.GroupId != nil {
-				have[*pair.GroupId] = true
+			if pair.GroupId == nil {
+				continue
 			}
+			if have[*perm.FromPort] == nil {
+				have[*perm.FromPort] = map[string]bool{}
+			}
+			have[*perm.FromPort][*pair.GroupId] = true
 		}
 	}
 	return have
 }
 
-// revokeStaleIngress removes ingress rules, on the engine's own port, for
-// any consumer group in have but not in desired. Only touches rules shaped
-// like ones this package creates, so anything unexpected is left alone.
-func revokeStaleIngress(ctx context.Context, ec2Client cloudctlaws.EC2Client, groupID string, port int32, have, desired map[string]bool) error {
+// revokeStaleIngress removes the rules on port for any consumer group in
+// have but not in desired, and returns the groups whose rule is gone.
+func revokeStaleIngress(ctx context.Context, ec2Client cloudctlaws.EC2Client, groupID string, port int32, have, desired map[string]bool) (revoked []string, err error) {
 	var firstErr error
 	for _, staleGroupID := range slices.Sorted(maps.Keys(have)) {
 		if desired[staleGroupID] {
@@ -508,11 +540,15 @@ func revokeStaleIngress(ctx context.Context, ec2Client cloudctlaws.EC2Client, gr
 				UserIdGroupPairs: []types.UserIdGroupPair{{GroupId: aws.String(staleGroupID)}},
 			}},
 		})
-		if err != nil && !isNotFoundPermission(err) && firstErr == nil {
-			firstErr = wrapEC2Error(err, fmt.Sprintf("revoking stale ingress for security group %q", staleGroupID))
+		if err != nil && !isNotFoundPermission(err) {
+			if firstErr == nil {
+				firstErr = wrapEC2Error(err, fmt.Sprintf("revoking stale ingress for security group %q", staleGroupID))
+			}
+			continue
 		}
+		revoked = append(revoked, staleGroupID)
 	}
-	return firstErr
+	return revoked, firstErr
 }
 
 // consumerPodSecurityGroupARN reads a consuming CR's own published pod
