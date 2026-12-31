@@ -387,8 +387,11 @@ func TestEnsurePodNetworkIdentity_MigratesVPC_WhenNoLongerJustified(t *testing.T
 	if !ok || newGroup.vpcID != "vpc-vpc-b-subnets" {
 		t.Errorf("expected the new group to live in the newly resolved VPC, got %+v", newGroup)
 	}
-	if _, stillThere := ec2Client.groups[*existing.GroupId]; !stillThere {
-		t.Error("expected the old, now-orphaned group to be left alone, not deleted - that's this tradeoff's accepted cost")
+	if _, stillThere := ec2Client.groups[*existing.GroupId]; stillThere {
+		t.Error("expected the group of the VPC no longer consumed deleted, not left behind")
+	}
+	if len(ledger) != 1 {
+		t.Errorf("ledger = %+v, want only the new group's entry", ledger)
 	}
 }
 
@@ -1005,4 +1008,127 @@ func consentingServiceAccount() *corev1.ServiceAccount {
 	return &corev1.ServiceAccount{
 		Namespace: "fulfillment", Name: "fulfillment-service",
 		Annotations: map[string]string{serviceaccount.AllowClaimAnnotation: "fulfillment-service"}}
+}
+
+// movePodGroupToVPCB records a pod group in vpc-a for a consumer that now
+// consumes only an instance in vpc-b.
+func movePodGroupToVPCB(t *testing.T, ec2Client *fakeEC2) (client.Client, []depsv1alpha1.ConsumeRef, []depsv1alpha1.ManagedResource, string) {
+	t.Helper()
+	producerB := newProducerWithInstance("default", "checkout-service", "orders-db", "vpc-b-subnets")
+	k8sClient := fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(producerB, consentingServiceAccount()).Build()
+	groupName := cloudctlaws.ResourceName("fulfillment", "fulfillment-service", "rds-pod-sg", "network-identity", 255)
+	existing, err := ec2Client.CreateSecurityGroup(context.Background(), &ec2.CreateSecurityGroupInput{
+		GroupName: &groupName, VpcId: aws.String("vpc-vpc-a-subnets"),
+		TagSpecifications: []ec2types.TagSpecification{{
+			ResourceType: ec2types.ResourceTypeSecurityGroup,
+			Tags:         mapToEC2Tags(cloudctlaws.OwnerTags("fulfillment", "fulfillment-service", "uid-1")),
+		}},
+	})
+	if err != nil {
+		t.Fatalf("setup: creating the vpc-a group: %v", err)
+	}
+	ledger := []depsv1alpha1.ManagedResource{{
+		Type: podNetworkIdentityResourceType, Name: podNetworkIdentityLedgerName,
+		ARN: "arn:aws:ec2:" + testRegion + ":" + testAccountID + ":security-group/" + *existing.GroupId,
+	}}
+	consumes := []depsv1alpha1.ConsumeRef{{Namespace: "default", Name: "checkout-service", ResourceName: "orders-db"}}
+	return k8sClient, consumes, ledger, *existing.GroupId
+}
+
+// Pods started before the switch keep the old group until they restart, and a
+// producer's rule may still name it. The pods are moved to the new group at
+// once, and the old one is kept on record until it can go.
+func TestEnsurePodNetworkIdentity_AReplacedGroupInUseIsKeptOnRecordUntilItCanGo(t *testing.T) {
+	rdsClient := newFakeRDS()
+	ec2Client := newFakeEC2()
+	k8sClient, consumes, ledger, oldGroupID := movePodGroupToVPCB(t, ec2Client)
+	ec2Client.groups["sg-owner"] = &fakeSecurityGroup{
+		id: "sg-owner", name: "owner", vpcID: "vpc-vpc-a-subnets",
+		ingress: []fakeIngressRule{{sourceGroupID: oldGroupID, fromPort: 5432, toPort: 5432}},
+	}
+	ensure := func(ledger []depsv1alpha1.ManagedResource) ([]depsv1alpha1.ManagedResource, error) {
+		return EnsurePodNetworkIdentity(context.Background(), rdsClient, ec2Client, k8sClient,
+			"fulfillment", "fulfillment-service", "uid-1", "fulfillment-service", testRegion, testAccountID, consumes, ledger)
+	}
+
+	ledger, err := ensure(ledger)
+	var reconcileErr *cloudctlaws.ReconcileError
+	if !errors.As(err, &reconcileErr) || !reconcileErr.Retryable || reconcileErr.Reason != "WaitingForRuleRelease" {
+		t.Fatalf("expected a retryable WaitingForRuleRelease error while the old group is in use, got %v", err)
+	}
+	newGroupID := podGroupID(t, ledger)
+	if newGroupID == oldGroupID || ec2Client.groups[newGroupID].vpcID != "vpc-vpc-b-subnets" {
+		t.Fatalf("expected the new group in vpc-b published, got %s", newGroupID)
+	}
+	policyName := cloudctlaws.ResourceName("fulfillment", "fulfillment-service", "rds-pod-sg-policy", "network-identity", 255)
+	groupIDs, _, _ := unstructured.NestedStringSlice(getSecurityGroupPolicy(t, k8sClient, "fulfillment", policyName).Object, "spec", "securityGroups", "groupIds")
+	if !slices.Contains(groupIDs, newGroupID) || slices.Contains(groupIDs, oldGroupID) {
+		t.Errorf("policy groups = %v, want the new group and not the old", groupIDs)
+	}
+	replaced, kept := status.FindManagedResource(ledger, podNetworkIdentityResourceType, replacedPodGroupPrefix+oldGroupID)
+	if !kept || SecurityGroupIDFromARN(replaced.ARN) != oldGroupID || replaced.PendingDeletionSince == nil {
+		t.Fatalf("expected the old group kept on record as being deleted, got %+v", replaced)
+	}
+
+	ec2Client.groups["sg-owner"].ingress = nil
+	ledger, err = ensure(ledger)
+	if err != nil {
+		t.Fatalf("second EnsurePodNetworkIdentity() error = %v", err)
+	}
+	if _, exists := ec2Client.groups[oldGroupID]; exists {
+		t.Error("expected the old group deleted once nothing uses it")
+	}
+	if status.HasManagedResource(ledger, podNetworkIdentityResourceType, replacedPodGroupPrefix+oldGroupID) {
+		t.Error("expected the old group's entry removed")
+	}
+	if podGroupID(t, ledger) != newGroupID {
+		t.Error("expected the new group still published")
+	}
+}
+
+// A consumer deleted while a replaced group is still waiting deletes that
+// group too, so neither is left behind.
+func TestCleanupPodNetworkIdentity_DeletesAReplacedGroupToo(t *testing.T) {
+	rdsClient := newFakeRDS()
+	ec2Client := newFakeEC2()
+	k8sClient, consumes, ledger, oldGroupID := movePodGroupToVPCB(t, ec2Client)
+	ec2Client.groups["sg-owner"] = &fakeSecurityGroup{
+		id: "sg-owner", name: "owner", vpcID: "vpc-vpc-a-subnets",
+		ingress: []fakeIngressRule{{sourceGroupID: oldGroupID, fromPort: 5432, toPort: 5432}},
+	}
+	ledger, _ = EnsurePodNetworkIdentity(context.Background(), rdsClient, ec2Client, k8sClient,
+		"fulfillment", "fulfillment-service", "uid-1", "fulfillment-service", testRegion, testAccountID, consumes, ledger)
+	newGroupID := podGroupID(t, ledger)
+	ec2Client.groups["sg-owner"].ingress = nil
+
+	ledger, err := CleanupPodNetworkIdentity(context.Background(), ec2Client, k8sClient, "fulfillment", "fulfillment-service", "uid-1", "fulfillment-service", ledger)
+	if err != nil {
+		t.Fatalf("CleanupPodNetworkIdentity() error = %v", err)
+	}
+	for _, id := range []string{oldGroupID, newGroupID} {
+		if _, exists := ec2Client.groups[id]; exists {
+			t.Errorf("expected group %s deleted", id)
+		}
+	}
+	if len(ledger) != 0 {
+		t.Errorf("ledger = %+v, want empty", ledger)
+	}
+}
+
+// A failed read of the recorded group is not a missing group: taking it for
+// one would resolve the VPC afresh and could create a second group elsewhere.
+func TestEnsurePodNetworkIdentity_AFailedReadOfTheRecordedGroupIsAnError(t *testing.T) {
+	rdsClient := newFakeRDS()
+	ec2Client := newFakeEC2()
+	k8sClient, consumes, ledger, _ := movePodGroupToVPCB(t, ec2Client)
+	ec2Client.describeGroupByIDErr = &fakeAWSError{code: "RequestLimitExceeded", fault: smithy.FaultClient}
+
+	_, err := EnsurePodNetworkIdentity(context.Background(), rdsClient, ec2Client, k8sClient,
+		"fulfillment", "fulfillment-service", "uid-1", "fulfillment-service", testRegion, testAccountID, consumes, ledger)
+	if err == nil {
+		t.Fatal("expected the failed read returned as an error")
+	}
+	if len(ec2Client.groups) != 1 {
+		t.Errorf("groups = %d, want no new group created on a failed read", len(ec2Client.groups))
+	}
 }
