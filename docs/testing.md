@@ -86,10 +86,12 @@ in `.github/workflows/test.yml`.
 
 ## AWS Emulator (`make test-emulator`, CI-gated on every push)
 
-Runs the KMS and alarm live tests, which LocalStack can't serve, and the
-SQS, S3, DynamoDB and IAM integration tests against
+Runs the live tests of every service but SNS, RDS's included, and the SQS,
+S3, DynamoDB and IAM integration tests against
 [AWS Emulator](https://github.com/aws/aws-emulator). Needs only Docker: Go
-runs in a container.
+runs in a container. The RDS test builds its own VPC and DB subnet group
+there. A pass here doesn't replace the live run: the emulator has its own
+gaps, and the tests that need AWS itself skip.
 
 - **Pinned and verified.** The package version and its SHA-256 are in the
   `Makefile`; the image build fails unless the package is signed by the key
@@ -102,8 +104,10 @@ runs in a container.
 - **Telemetry off**, and signature checks off so the tests' fixed test
   credentials work.
 - **SNS is excluded** until
-  [aws/aws-emulator#459](https://github.com/aws/aws-emulator/issues/459) is
-  fixed: it applies `aws:SecureTransport` deny statements to HTTPS requests.
+  [aws/aws-emulator#459](https://github.com/aws/aws-emulator/issues/459) and
+  [#858](https://github.com/aws/aws-emulator/issues/858) are fixed: it applies
+  `aws:SecureTransport` deny statements to HTTPS requests, and SNS delivers to
+  SQS without that key, so every queue's deny drops the delivery.
   e2e stays on LocalStack, since the emulator's certificate covers only
   `localhost` ([#23](https://github.com/aws/aws-emulator/issues/23)).
 
@@ -160,7 +164,7 @@ about 16 minutes including teardown and costing a few cents. `make
 test-live` allows 45 minutes for the package. It needs a
 pre-existing DB subnet group (`RDS_LIVE_TEST_SUBNET_GROUP`) and optionally an
 existing enabled KMS key (`RDS_LIVE_TEST_KMS_KEY_ARN`, never modified by the
-test); it skips if the subnet group isn't set.
+test); against AWS it skips if the subnet group isn't set.
 
 Some live tests need more than the operator's own permissions. The policy
 checks call `access-analyzer:ValidatePolicy` (free, skipped when denied), and
