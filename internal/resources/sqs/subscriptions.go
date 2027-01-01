@@ -18,6 +18,8 @@ package sqs
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
@@ -56,8 +58,17 @@ func subscriptionLedgerName(queueName string, ref depsv1alpha1.ConsumeRef) strin
 // subscriptionAllowSid derives the queue resource-policy Sid for one
 // subscription from its own ledger name, rather than from the ConsumeRef
 // separately - so Ensure and Cleanup always compute the identical Sid
-// from the same string, with nothing to keep in sync by hand.
+// from the same string, with nothing to keep in sync by hand. It is a hash:
+// names can contain "-", so any readable joining of them can make two
+// subscriptions share a Sid.
 func subscriptionAllowSid(ledgerName string) string {
+	sum := sha256.Sum256([]byte(ledgerName))
+	return "cloudctl-sub-" + hex.EncodeToString(sum[:])[:16]
+}
+
+// legacySubscriptionAllowSid is the Sid earlier versions wrote, removed
+// wherever the current one is written or removed.
+func legacySubscriptionAllowSid(ledgerName string) string {
 	return "cloudctl-sub-" + strings.ReplaceAll(ledgerName, "/", "-")
 }
 
@@ -99,6 +110,7 @@ func EnsureSubscriptions(
 ) ([]depsv1alpha1.ManagedResource, error) {
 	var firstErr error
 	var allows []subscriptionAllowStatement
+	var legacy []string
 	for _, ref := range subscribesTo {
 		topicARN, ok, err := resolveTopicARN(ctx, k8sClient, namespace, crName, ref)
 		if err != nil && firstErr == nil {
@@ -153,8 +165,9 @@ func EnsureSubscriptions(
 		}
 
 		allows = append(allows, subscriptionAllow(subscriptionAllowSid(ledgerName), queueARN, topicARN))
+		legacy = append(legacy, legacySubscriptionAllowSid(ledgerName))
 	}
-	if err := ensureSubscriptionAllows(ctx, sqsClient, queueURL, allows); err != nil && firstErr == nil {
+	if err := ensureSubscriptionAllows(ctx, sqsClient, queueURL, allows, legacy); err != nil && firstErr == nil {
 		firstErr = fmt.Errorf("granting subscribed topics send access to queue %q: %w", queueName, err)
 	}
 	return ledger, firstErr
@@ -190,6 +203,23 @@ func CleanupSubscriptions(
 	ledger []depsv1alpha1.ManagedResource,
 	recordEvent status.EventRecorder,
 ) ([]depsv1alpha1.ManagedResource, error) {
+	return cleanupSubscriptions(ctx, snsClient, sqsClient, k8sClient, namespace, crName, queueName,
+		func() (string, error) { return queueURL, nil }, subscribesTo, ledger, recordEvent)
+}
+
+// cleanupSubscriptions is CleanupSubscriptions with the queue URL resolved
+// only once a subscription is to be removed. "" is a queue that is gone.
+func cleanupSubscriptions(
+	ctx context.Context,
+	snsClient cloudctlaws.SNSClient,
+	sqsClient sqsAPI,
+	k8sClient client.Client,
+	namespace, crName, queueName string,
+	resolveQueueURL func() (string, error),
+	subscribesTo []depsv1alpha1.ConsumeRef,
+	ledger []depsv1alpha1.ManagedResource,
+	recordEvent status.EventRecorder,
+) ([]depsv1alpha1.ManagedResource, error) {
 	authorized := map[string]bool{}
 	for _, ref := range subscribesTo {
 		_, ok, err := resolveTopicARN(ctx, k8sClient, namespace, crName, ref)
@@ -212,23 +242,15 @@ func CleanupSubscriptions(
 		if authorized[entry.Name] {
 			continue
 		}
-
-		arn := entry.ARN
-		var notFound *snstypes.NotFoundException
-		if _, err := snsClient.Unsubscribe(ctx, &sns.UnsubscribeInput{SubscriptionArn: &arn}); err != nil && !errors.As(err, &notFound) {
+		queueURL, err := resolveQueueURL()
+		if err != nil {
+			return ledger, err
+		}
+		if err := removeSubscription(ctx, snsClient, sqsClient, queueURL, entry); err != nil {
 			if firstErr == nil {
-				firstErr = fmt.Errorf("unsubscribing %q: %w", entry.Name, err)
+				firstErr = err
 			}
 			continue
-		}
-		// With the queue gone there is no policy to edit.
-		if queueURL != "" {
-			if err := removeSubscriptionAllow(ctx, sqsClient, queueURL, subscriptionAllowSid(entry.Name)); err != nil {
-				if firstErr == nil {
-					firstErr = fmt.Errorf("revoking queue policy grant for %q: %w", entry.Name, err)
-				}
-				continue
-			}
 		}
 		status.RemoveManagedResource(&ledger, subscriptionResourceType, entry.Name)
 		if recordEvent != nil {
@@ -236,6 +258,24 @@ func CleanupSubscriptions(
 		}
 	}
 	return ledger, firstErr
+}
+
+// removeSubscription unsubscribes and removes the topic's grant from the
+// queue policy. With the queue gone, queueURL is "" and there is no policy to
+// edit.
+func removeSubscription(ctx context.Context, snsClient cloudctlaws.SNSClient, sqsClient sqsAPI, queueURL string, entry depsv1alpha1.ManagedResource) error {
+	arn := entry.ARN
+	var notFound *snstypes.NotFoundException
+	if _, err := snsClient.Unsubscribe(ctx, &sns.UnsubscribeInput{SubscriptionArn: &arn}); err != nil && !errors.As(err, &notFound) {
+		return fmt.Errorf("unsubscribing %q: %w", entry.Name, err)
+	}
+	if queueURL == "" {
+		return nil
+	}
+	if err := removeSubscriptionAllow(ctx, sqsClient, queueURL, subscriptionAllowSid(entry.Name), legacySubscriptionAllowSid(entry.Name)); err != nil {
+		return fmt.Errorf("revoking queue policy grant for %q: %w", entry.Name, err)
+	}
+	return nil
 }
 
 // subscriptionAllowStatement grants one SNS topic permission to deliver
@@ -263,9 +303,10 @@ func subscriptionAllow(sid, queueArn, topicArn string) subscriptionAllowStatemen
 	}
 }
 
-// ensureSubscriptionAllows merges allows into the queue policy by Sid and
-// writes only when one is missing or differs, to lose fewer concurrent edits.
-func ensureSubscriptionAllows(ctx context.Context, sqsClient sqsAPI, queueURL string, allows []subscriptionAllowStatement) error {
+// ensureSubscriptionAllows merges allows into the queue policy by Sid, drops
+// the legacy Sids, and writes only when something changed, to lose fewer
+// concurrent edits.
+func ensureSubscriptionAllows(ctx context.Context, sqsClient sqsAPI, queueURL string, allows []subscriptionAllowStatement, legacy []string) error {
 	if len(allows) == 0 {
 		return nil
 	}
@@ -274,6 +315,11 @@ func ensureSubscriptionAllows(ctx context.Context, sqsClient sqsAPI, queueURL st
 		return err
 	}
 	changed := false
+	for _, sid := range legacy {
+		var removed bool
+		doc.Statement, removed = awspolicy.Remove(doc.Statement, sid)
+		changed = changed || removed
+	}
 	for _, allow := range allows {
 		statements, statementChanged, err := awspolicy.Upsert(doc.Statement, allow.Sid, allow)
 		if err != nil {
@@ -287,19 +333,23 @@ func ensureSubscriptionAllows(ctx context.Context, sqsClient sqsAPI, queueURL st
 	return writePolicy(ctx, sqsClient, queueURL, doc)
 }
 
-// removeSubscriptionAllow removes exactly the Sid addSubscriptionAllow
-// added, leaving any other pre-existing policy statements (including
-// other topics' own grants) untouched.
-func removeSubscriptionAllow(ctx context.Context, sqsClient sqsAPI, queueURL, sid string) error {
+// removeSubscriptionAllow removes exactly the Sids named, leaving any other
+// pre-existing policy statements (including other topics' own grants)
+// untouched.
+func removeSubscriptionAllow(ctx context.Context, sqsClient sqsAPI, queueURL string, sids ...string) error {
 	doc, err := readPolicy(ctx, sqsClient, queueURL)
 	if err != nil {
 		return err
 	}
-	statements, changed := awspolicy.Remove(doc.Statement, sid)
+	changed := false
+	for _, sid := range sids {
+		var removed bool
+		doc.Statement, removed = awspolicy.Remove(doc.Statement, sid)
+		changed = changed || removed
+	}
 	if !changed {
 		return nil
 	}
-	doc.Statement = statements
 	if len(doc.Statement) == 0 {
 		_, err := sqsClient.SetQueueAttributes(ctx, &sqs.SetQueueAttributesInput{
 			QueueUrl:   &queueURL,

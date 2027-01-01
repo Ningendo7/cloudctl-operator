@@ -1088,9 +1088,8 @@ func TestCleanup_QueueDeletedByHand_StillTearsDownItsSubscriptions(t *testing.T)
 func TestCleanup_ThrottledQueueLookup_IsReportedNotSkippedBySubscriptionTeardown(t *testing.T) {
 	sqsClient, snsClient, k8sClient, ledger, queueName, ref := subscribedQueue(t, depsv1alpha1.DeletionPolicyRetain, false)
 	sqsClient.getQueueUrlErr = &fakeAWSError{code: "ThrottlingException", fault: smithy.FaultServer}
-	spec := &depsv1alpha1.SQSSpec{Resources: []depsv1alpha1.SQSQueueSpec{
-		{Name: "orders", SubscribesTo: []depsv1alpha1.ConsumeRef{ref}},
-	}}
+	// Still declared, no longer subscribed: the subscription is to be removed.
+	spec := &depsv1alpha1.SQSSpec{Resources: []depsv1alpha1.SQSQueueSpec{{Name: "orders"}}}
 
 	updated, _, err := Cleanup(context.Background(), sqsClient, snsClient, k8sClient,
 		"default", "checkout-service", "uid-1", spec, ledger, false, false, nil)
@@ -1106,6 +1105,27 @@ func TestCleanup_ThrottledQueueLookup_IsReportedNotSkippedBySubscriptionTeardown
 	}
 	if !status.HasManagedResource(updated, subscriptionResourceType, subscriptionLedgerName(queueName, ref)) {
 		t.Error("expected the subscription entry to be kept for the next pass")
+	}
+}
+
+// The URL is only needed to edit the policy of a subscription being removed.
+func TestCleanup_ASubscriptionThatStaysCostsNoQueueLookup(t *testing.T) {
+	sqsClient, snsClient, k8sClient, ledger, queueName, ref := subscribedQueue(t, depsv1alpha1.DeletionPolicyRetain, false)
+	spec := &depsv1alpha1.SQSSpec{Resources: []depsv1alpha1.SQSQueueSpec{
+		{Name: "orders", SubscribesTo: []depsv1alpha1.ConsumeRef{ref}},
+	}}
+	before := sqsClient.getQueueUrlCalls
+
+	updated, _, err := Cleanup(context.Background(), sqsClient, snsClient, k8sClient,
+		"default", "checkout-service", "uid-1", spec, ledger, false, false, nil)
+	if err != nil {
+		t.Fatalf("Cleanup() error = %v", err)
+	}
+	if got := sqsClient.getQueueUrlCalls - before; got != 0 {
+		t.Errorf("GetQueueUrl calls = %d, want none with nothing to remove", got)
+	}
+	if !status.HasManagedResource(updated, subscriptionResourceType, subscriptionLedgerName(queueName, ref)) {
+		t.Error("the subscription that stays was dropped")
 	}
 }
 

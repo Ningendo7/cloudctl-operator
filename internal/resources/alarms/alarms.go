@@ -41,6 +41,7 @@ package alarms
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"sync"
@@ -115,10 +116,13 @@ type ownership struct {
 
 // OwnerChecks remembers when each alarm was last found tagged as its CR's, so
 // an unchanged alarm's tags are read once per trust window instead of on
-// every pass. It is kept in memory: after a restart every alarm is read once.
-// The zero value is ready to use, and a nil one reads every time.
+// every pass. It also remembers alarms found to be another CR's: the name
+// prefix of CR "api" matches every alarm of CR "api-worker". It is kept in
+// memory: after a restart every alarm is read once. The zero value is ready
+// to use, and a nil one reads every time.
 type OwnerChecks struct {
 	checked sync.Map // ownerCheckKey -> time.Time
+	foreign sync.Map // ownerCheckKey -> time.Time
 }
 
 // ownerCheckKey includes the UID, so a CR recreated under the same name
@@ -128,11 +132,7 @@ func ownerCheckKey(own ownership, alarmName string) string {
 }
 
 func (c *OwnerChecks) recent(key string) bool {
-	if c == nil {
-		return false
-	}
-	at, ok := c.checked.Load(key)
-	return ok && time.Since(at.(time.Time)) <= status.TrustWindow
+	return c != nil && withinTrustWindow(&c.checked, key)
 }
 
 func (c *OwnerChecks) record(key string) {
@@ -145,6 +145,30 @@ func (c *OwnerChecks) forget(key string) {
 	if c != nil {
 		c.checked.Delete(key)
 	}
+}
+
+func (c *OwnerChecks) recentlyForeign(key string) bool {
+	return c != nil && withinTrustWindow(&c.foreign, key)
+}
+
+func (c *OwnerChecks) recordForeign(key string) {
+	if c != nil {
+		c.foreign.Store(key, time.Now())
+	}
+}
+
+// withinTrustWindow reports a time stored under key no older than the trust
+// window, and drops one that is.
+func withinTrustWindow(m *sync.Map, key string) bool {
+	at, ok := m.Load(key)
+	if !ok {
+		return false
+	}
+	if time.Since(at.(time.Time)) > status.TrustWindow {
+		m.Delete(key)
+		return false
+	}
+	return true
 }
 
 // Ensure reconciles this CR's alarms against AWS: computes the desired set
@@ -180,6 +204,7 @@ func Ensure(
 	}
 
 	var alarmActions []string
+	var unresolved error
 	if alarmsSpec != nil && alarmsSpec.SnsTopicRef != nil {
 		ref := *alarmsSpec.SnsTopicRef
 		consumer := &depsv1alpha1.AppDependencies{
@@ -189,23 +214,31 @@ func Ensure(
 		if err != nil {
 			return mayExistAfterFailure(mayExist), err
 		}
-		if !ok {
-			return mayExistAfterFailure(mayExist), &cloudctlaws.ReconcileError{
-				Err:           fmt.Errorf("alarms.snsTopicRef %s/%s/%s is not yet authorized (producer must list this CR in the topic's sharedWith) or does not exist yet", ref.Namespace, ref.Name, ref.ResourceName),
+		if ok {
+			alarmActions = []string{arn}
+		} else {
+			unresolved = &cloudctlaws.ReconcileError{
+				Err: fmt.Errorf("alarms.snsTopicRef %s/%s/%s does not resolve: the producer doesn't list this CR in the topic's sharedWith, "+
+					"or the topic doesn't exist (yet); the alarms notify nothing until it does", ref.Namespace, ref.Name, ref.ResourceName),
 				Retryable:     true,
 				WakesOnChange: true,
 			}
 		}
-		alarmActions = []string{arn}
 	}
 
 	if len(desired) == 0 && mayExist != nil && !*mayExist {
-		return false, nil
+		return false, unresolved
 	}
-	if err := reconcileAlarms(ctx, cwClient, own, desired, alarmActions, checks); err != nil {
+	// A topic that no longer resolves may be gone, or another team's that
+	// this CR may no longer use, so the alarms stop naming it. None is
+	// created without the topic it was declared with.
+	if err := reconcileAlarmsWith(ctx, cwClient, own, desired, alarmActions, unresolved == nil, checks); err != nil {
 		// A failed pass may have created some alarms, or failed to delete
 		// some: assume they exist.
-		return true, err
+		return true, errors.Join(err, unresolved)
+	}
+	if unresolved != nil {
+		return mayExistAfterFailure(mayExist), unresolved
 	}
 	return len(desired) > 0, nil
 }
@@ -405,6 +438,20 @@ func reconcileAlarms(
 	alarmActions []string,
 	checks *OwnerChecks,
 ) error {
+	return reconcileAlarmsWith(ctx, cwClient, own, desired, alarmActions, true, checks)
+}
+
+// reconcileAlarmsWith is reconcileAlarms, creating a missing alarm only if
+// createMissing is set.
+func reconcileAlarmsWith(
+	ctx context.Context,
+	cwClient cloudctlaws.CloudWatchClient,
+	own ownership,
+	desired []alarmDef,
+	alarmActions []string,
+	createMissing bool,
+	checks *OwnerChecks,
+) error {
 	// A plain literal, not run through ResourceName's hashing — this is
 	// only a narrowing filter for DescribeAlarms; isAlarmOwnedByUs below is
 	// what actually gates any create, update, or delete.
@@ -425,6 +472,9 @@ func reconcileAlarms(
 		desiredByName[d.name] = struct{}{}
 
 		current, exists := existingByName[d.name]
+		if !exists && !createMissing {
+			continue
+		}
 		if err := reconcileAlarm(ctx, cwClient, own, d, current, exists, alarmActions, checks); err != nil && firstErr == nil {
 			firstErr = err
 		}
@@ -512,6 +562,10 @@ func deleteUndeclaredAlarms(
 		if _, stillDesired := desiredByName[name]; stillDesired {
 			continue
 		}
+		key := ownerCheckKey(own, name)
+		if checks.recentlyForeign(key) {
+			continue
+		}
 		owned, err := isAlarmOwnedByUs(ctx, cwClient, own, name)
 		if err != nil {
 			if firstErr == nil {
@@ -519,10 +573,12 @@ func deleteUndeclaredAlarms(
 			}
 			continue
 		}
-		if owned {
-			toDelete = append(toDelete, name)
-			checks.forget(ownerCheckKey(own, name))
+		if !owned {
+			checks.recordForeign(key)
+			continue
 		}
+		toDelete = append(toDelete, name)
+		checks.forget(key)
 	}
 	if len(toDelete) > 0 {
 		if _, err := cwClient.DeleteAlarms(ctx, &cloudwatch.DeleteAlarmsInput{AlarmNames: toDelete}); err != nil && firstErr == nil {

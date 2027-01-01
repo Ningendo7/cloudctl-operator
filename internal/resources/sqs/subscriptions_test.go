@@ -531,3 +531,100 @@ func TestEnsure_ASubscribedQueueIsLookedUpOncePerPass(t *testing.T) {
 		t.Errorf("GetQueueUrl calls in a steady-state pass = %d, want 1", got)
 	}
 }
+
+// Names can contain "-", so team-a/orders/events and team/a-orders/events
+// read the same once their "/" become "-". Each topic still needs a grant of
+// its own, or one topic's deliveries are dropped.
+func TestEnsureSubscriptions_RefsThatReadAlikeGetAGrantEach(t *testing.T) {
+	sqsClient := newFakeSQS()
+	snsClient := newFakeSNSSubscriber()
+	queueURL, queueARN := newSubscriptionTestQueue(sqsClient, "inbox")
+	first := newAuthorizedTopicProducer("team-a", "orders", "events",
+		"arn:aws:sns:us-east-1:123456789012:first", "default", "checkout-service")
+	second := newAuthorizedTopicProducer("team", "a-orders", "events",
+		"arn:aws:sns:us-east-1:123456789012:second", "default", "checkout-service")
+	k8sClient := fake.NewClientBuilder().WithScheme(newSchemeForKMSKeyRefTest(t)).WithObjects(first, second).Build()
+	refs := []depsv1alpha1.ConsumeRef{
+		{Namespace: "team-a", Name: "orders", ResourceName: "events"},
+		{Namespace: "team", Name: "a-orders", ResourceName: "events"},
+	}
+	var ledger []depsv1alpha1.ManagedResource
+	pass := func(refs []depsv1alpha1.ConsumeRef) {
+		t.Helper()
+		var err error
+		ledger, err = EnsureSubscriptions(context.Background(), snsClient, sqsClient, k8sClient,
+			"default", "checkout-service", "inbox", queueURL, queueARN, refs, ledger, nil)
+		if err != nil {
+			t.Fatalf("EnsureSubscriptions() error = %v", err)
+		}
+	}
+	q := sqsClient.queues["inbox"]
+
+	pass(refs)
+	if policyStatementCount(t, q.policy) != 2 || !strings.Contains(q.policy, ":first") || !strings.Contains(q.policy, ":second") {
+		t.Fatalf("policy = %s, want a grant for each topic", q.policy)
+	}
+	writes := sqsClient.setQueueAttributesCalls
+	pass(refs)
+	if sqsClient.setQueueAttributesCalls != writes {
+		t.Error("the policy is rewritten on a pass that changes nothing")
+	}
+
+	if _, err := CleanupSubscriptions(context.Background(), snsClient, sqsClient, k8sClient,
+		"default", "checkout-service", "inbox", queueURL, refs[1:], ledger, nil); err != nil {
+		t.Fatalf("CleanupSubscriptions() error = %v", err)
+	}
+	if policyStatementCount(t, q.policy) != 1 || !strings.Contains(q.policy, ":second") {
+		t.Errorf("policy = %s, want only the remaining topic's grant", q.policy)
+	}
+}
+
+// A queue granted by an earlier version keeps its statement under the old
+// Sid. It is replaced, not left next to the new one where removing the
+// subscription would never reach it.
+func TestEnsureSubscriptions_ReplacesAGrantUnderTheOldSid(t *testing.T) {
+	sqsClient := newFakeSQS()
+	snsClient := newFakeSNSSubscriber()
+	queueURL, queueARN := newSubscriptionTestQueue(sqsClient, "orders")
+	producer := newAuthorizedTopicProducer("team-b", "platform-service", "events",
+		"arn:aws:sns:us-east-1:123456789012:events", "default", "checkout-service")
+	k8sClient := fake.NewClientBuilder().WithScheme(newSchemeForKMSKeyRefTest(t)).WithObjects(producer).Build()
+	ref := depsv1alpha1.ConsumeRef{Namespace: "team-b", Name: "platform-service", ResourceName: "events"}
+	ledgerName := subscriptionLedgerName("orders", ref)
+	old, err := json.Marshal(policyDocument{Version: "2012-10-17", Statement: []json.RawMessage{mustMarshal(t,
+		subscriptionAllow(legacySubscriptionAllowSid(ledgerName), queueARN, "arn:aws:sns:us-east-1:123456789012:events"))}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqsClient.queues["orders"].policy = string(old)
+
+	ledger, err := EnsureSubscriptions(context.Background(), snsClient, sqsClient, k8sClient,
+		"default", "checkout-service", "orders", queueURL, queueARN, []depsv1alpha1.ConsumeRef{ref}, nil, nil)
+	if err != nil {
+		t.Fatalf("EnsureSubscriptions() error = %v", err)
+	}
+	q := sqsClient.queues["orders"]
+	if policyStatementCount(t, q.policy) != 1 || strings.Contains(q.policy, legacySubscriptionAllowSid(ledgerName)) ||
+		!strings.Contains(q.policy, subscriptionAllowSid(ledgerName)) {
+		t.Fatalf("policy = %s, want the grant under the new Sid only", q.policy)
+	}
+
+	// Removing the subscription removes a statement under the old Sid too.
+	sqsClient.queues["orders"].policy = string(old)
+	if _, err := CleanupSubscriptions(context.Background(), snsClient, sqsClient, k8sClient,
+		"default", "checkout-service", "orders", queueURL, nil, ledger, nil); err != nil {
+		t.Fatalf("CleanupSubscriptions() error = %v", err)
+	}
+	if policyStatementCount(t, q.policy) != 0 {
+		t.Errorf("policy = %s, want the old grant removed with the subscription", q.policy)
+	}
+}
+
+func mustMarshal(t *testing.T, v any) json.RawMessage {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}

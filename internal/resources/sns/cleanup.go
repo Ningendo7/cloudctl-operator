@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -301,8 +302,8 @@ func unsubscribeAll(ctx context.Context, client snsAPI, topicArn string) (remove
 			return 0, err
 		}
 		for _, s := range out.Subscriptions {
-			if arn := aws.ToString(s.SubscriptionArn); arn != "" && arn != "PendingConfirmation" {
-				arns = append(arns, arn)
+			if confirmed(s) {
+				arns = append(arns, aws.ToString(s.SubscriptionArn))
 			}
 		}
 		if out.NextToken == nil {
@@ -320,6 +321,14 @@ func unsubscribeAll(ctx context.Context, client snsAPI, topicArn string) (remove
 	return removed, nil
 }
 
+// confirmed reports a subscription that delivers. One still pending has no
+// ARN yet and delivers nothing.
+func confirmed(s types.Subscription) bool {
+	arn := aws.ToString(s.SubscriptionArn)
+	return arn != "" && arn != "PendingConfirmation"
+}
+
+// hasSubscriptions reports whether anything still receives from the topic.
 func hasSubscriptions(ctx context.Context, client snsAPI, topicArn string) (bool, error) {
 	var nextToken *string
 	for {
@@ -330,7 +339,7 @@ func hasSubscriptions(ctx context.Context, client snsAPI, topicArn string) (bool
 		if err != nil {
 			return false, err
 		}
-		if len(out.Subscriptions) > 0 {
+		if slices.ContainsFunc(out.Subscriptions, confirmed) {
 			return true, nil
 		}
 		if out.NextToken == nil {

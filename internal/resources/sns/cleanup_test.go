@@ -215,6 +215,35 @@ func TestCleanup_HoldsNewlyEligibleTopicForQuietWindowBeforeDeleting(t *testing.
 	}
 }
 
+// A subscription never confirmed, such as an email nobody answered, delivers
+// nothing, so it doesn't hold the topic.
+func TestCleanup_AnUnconfirmedSubscriptionDoesNotHoldTheTopic(t *testing.T) {
+	client := newFakeSNS()
+	ledger := setupTopic(t, client, "default", "checkout-service", "events", depsv1alpha1.DeletionPolicyDelete, false)
+	topicArn := cloudctlaws.TopicARN(testRegion, testAccountID, cloudctlaws.ResourceName("default", "checkout-service", "sns", "events", 256))
+	client.topics[topicArn].subscriptionARNs = []string{"PendingConfirmation"}
+
+	ledger, _, err := Cleanup(context.Background(), client, "default", "checkout-service", "uid-1", &depsv1alpha1.SNSSpec{}, ledger, false, false, nil)
+	if err != nil {
+		t.Fatalf("first Cleanup() error = %v", err)
+	}
+	past := metav1.NewTime(time.Now().Add(-2 * deletionQuietWindow))
+	entry, _ := status.FindManagedResource(ledger, "sns", "events")
+	entry.PendingDeletionSince = &past
+	status.UpsertManagedResource(&ledger, entry)
+
+	updated, _, err := Cleanup(context.Background(), client, "default", "checkout-service", "uid-1", &depsv1alpha1.SNSSpec{}, ledger, false, false, nil)
+	if err != nil {
+		t.Fatalf("second Cleanup() error = %v", err)
+	}
+	if _, stillExists := client.topics[topicArn]; stillExists {
+		t.Error("the topic was held by a subscription that delivers nothing")
+	}
+	if status.HasManagedResource(updated, "sns", "events") {
+		t.Error("expected the topic's entry removed")
+	}
+}
+
 func TestCleanup_BlocksDeletingTopicWithActiveSubscriptions(t *testing.T) {
 	client := newFakeSNS()
 	ledger := setupTopic(t, client, "default", "checkout-service", "events", depsv1alpha1.DeletionPolicyDelete, false)
