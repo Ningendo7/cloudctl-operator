@@ -134,6 +134,24 @@ func TestEnsure_ProvisionsDedicatedKeyWhenEncryptionEnabled(t *testing.T) {
 	}
 }
 
+func TestEnsure_ARefusedBucketGetsNoDedicatedKey(t *testing.T) {
+	client := newFakeS3()
+	kmsClient := kmstest.NewFakeKMSClient()
+	client.buckets[bucketName("default", "checkout-service", "receipts", testAccountID)] = &fakeBucket{tags: map[string]string{cloudctlaws.OwnerTagKey: cloudctlaws.OwnerTagValue("default", "other-service")}}
+	spec := &depsv1alpha1.S3Spec{Resources: []depsv1alpha1.S3BucketSpec{
+		{Name: "receipts", Encryption: &depsv1alpha1.EncryptionSpec{Enabled: true}},
+	}}
+
+	ledger, err := Ensure(context.Background(), client, kmsClient, nil, "default", "checkout-service", "uid-1", testRegion, testAccountID, spec, nil, nil, nil)
+	var reconcileErr *cloudctlaws.ReconcileError
+	if !errors.As(err, &reconcileErr) || reconcileErr.Reason != reasons.OwnedByAnotherCR {
+		t.Fatalf("expected reason %s, got %v", reasons.OwnedByAnotherCR, err)
+	}
+	if kmsClient.KeyCount() != 0 || len(ledger) != 0 {
+		t.Errorf("a refused bucket must not get a key: %d keys, ledger %+v", kmsClient.KeyCount(), ledger)
+	}
+}
+
 func TestEnsure_CorrectsKMSKeyDriftOnExistingBucket(t *testing.T) {
 	client := newFakeS3()
 	kmsClient := kmstest.NewFakeKMSClient()

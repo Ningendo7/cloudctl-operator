@@ -147,32 +147,13 @@ func Ensure(
 				opts.lifecycleOverrideSet = true
 			}
 		}
-		if b.Encryption != nil {
-			if b.Encryption.KMSKeyRef != "" {
-				arn, ok := kms.SharedKeyARN(ledger, b.Encryption.KMSKeyRef)
-				if !ok {
-					if firstErr == nil {
-						firstErr = &cloudctlaws.ReconcileError{
-							Err:           fmt.Errorf("bucket %q: encryption.kmsKeyRef %q is not ready yet - declare it under kms.resources", b.Name, b.Encryption.KMSKeyRef),
-							Retryable:     true,
-							WakesOnChange: true,
-						}
-					}
-					continue
-				}
-				opts.kmsKeyARN = &arn
+		var keyErr error
+		opts.kmsKeyARN, ledger, keyErr = resolveBucketKey(ctx, awsClient, kmsClient, namespace, crName, crUID, accountID, b, ledger, checkpoint, recordEvent)
+		if keyErr != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("bucket %q: %w", b.Name, keyErr)
 			}
-			if b.Encryption.Enabled {
-				arn, updatedLedger, err := kms.EnsureDedicatedKey(ctx, kmsClient, namespace, crName, crUID, resourceType, b.Name, b.DeletionPolicy, ledger, checkpoint, recordEvent)
-				ledger = updatedLedger
-				if err != nil {
-					if firstErr == nil {
-						firstErr = fmt.Errorf("bucket %q: encryption key: %w", b.Name, err)
-					}
-					continue
-				}
-				opts.kmsKeyARN = &arn
-			}
+			continue
 		}
 
 		opts.checkAdoptedKey = kms.AdoptedKeyCheck(kmsClient, opts.kmsKeyARN)
@@ -184,6 +165,64 @@ func Ensure(
 		}
 	}
 	return ledger, firstErr
+}
+
+// resolveBucketKey returns the key the bucket is encrypted with: a shared one
+// from the ledger, or a dedicated one created for it. The ledger returned is
+// current even on error.
+func resolveBucketKey(
+	ctx context.Context,
+	awsClient s3API,
+	kmsClient cloudctlaws.KMSClient,
+	namespace, crName, crUID, accountID string,
+	b depsv1alpha1.S3BucketSpec,
+	ledger []depsv1alpha1.ManagedResource,
+	checkpoint status.Checkpoint,
+	recordEvent status.EventRecorder,
+) (*string, []depsv1alpha1.ManagedResource, error) {
+	if b.Encryption == nil {
+		return nil, ledger, nil
+	}
+	var kmsKeyARN *string
+	if b.Encryption.KMSKeyRef != "" {
+		arn, ok := kms.SharedKeyARN(ledger, b.Encryption.KMSKeyRef)
+		if !ok {
+			return nil, ledger, &cloudctlaws.ReconcileError{
+				Err:           fmt.Errorf("encryption.kmsKeyRef %q is not ready yet - declare it under kms.resources", b.Encryption.KMSKeyRef),
+				Retryable:     true,
+				WakesOnChange: true,
+			}
+		}
+		kmsKeyARN = &arn
+	}
+	if b.Encryption.Enabled {
+		if kms.DedicatedKeyWaitsForOwnership(ledger, resourceType, b.Name) {
+			if err := checkBucketOwnable(ctx, awsClient, namespace, crName, crUID, bucketName(namespace, crName, b.Name, accountID), b.Adopt); err != nil {
+				return nil, ledger, err
+			}
+		}
+		arn, updated, err := kms.EnsureDedicatedKey(ctx, kmsClient, namespace, crName, crUID, resourceType, b.Name, b.DeletionPolicy, ledger, checkpoint, recordEvent)
+		if err != nil {
+			return nil, updated, fmt.Errorf("encryption key: %w", err)
+		}
+		ledger = updated
+		kmsKeyARN = &arn
+	}
+	return kmsKeyARN, ledger, nil
+}
+
+// checkBucketOwnable returns the refusal ensureBucket would give an existing
+// bucket, or nil when the bucket is missing or may be taken over.
+func checkBucketOwnable(ctx context.Context, awsClient s3API, namespace, crName, crUID, bucket string, adopt bool) error {
+	tags, err := readBucketTags(ctx, awsClient, bucket)
+	if isNotFoundError(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	_, err = cloudctlaws.CheckExistingOwnership(ctx, "bucket", bucket, tags, namespace, crName, crUID, adopt)
+	return err
 }
 
 // ErrReplicationNotSupported is returned for any bucket requesting

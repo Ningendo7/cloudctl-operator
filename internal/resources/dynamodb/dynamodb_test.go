@@ -186,6 +186,69 @@ func TestEnsure_ProvisionsDedicatedKeyWhenEncryptionEnabled(t *testing.T) {
 	}
 }
 
+func TestEnsure_ARefusedTableGetsNoDedicatedKey(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		tags   map[string]string
+		reason string
+	}{
+		{"another CR's", map[string]string{cloudctlaws.OwnerTagKey: cloudctlaws.OwnerTagValue("default", "other-service")}, reasons.OwnedByAnotherCR},
+		{"untagged without adopt", map[string]string{}, reasons.AdoptRequired},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := newFakeDynamoDB()
+			kmsClient := kmstest.NewFakeKMSClient()
+			tableName := cloudctlaws.ResourceName("default", "checkout-service", "dynamodb", "sessions", 255)
+			client.tables[tableName] = &fakeTable{
+				arn:          "arn:aws:dynamodb:us-east-1:123456789012:table/" + tableName,
+				status:       types.TableStatusActive,
+				tags:         tc.tags,
+				partitionKey: "id",
+			}
+			spec := &depsv1alpha1.DynamoDBSpec{Resources: []depsv1alpha1.DynamoDBTableSpec{
+				{Name: "sessions", PartitionKey: "id", Encryption: &depsv1alpha1.EncryptionSpec{Enabled: true}},
+			}}
+
+			ledger, err := Ensure(context.Background(), client, kmsClient, nil, "default", "checkout-service", "uid-1", spec, nil, nil, nil)
+			var reconcileErr *cloudctlaws.ReconcileError
+			if !errors.As(err, &reconcileErr) || reconcileErr.Reason != tc.reason {
+				t.Fatalf("expected reason %s, got %v", tc.reason, err)
+			}
+			if kmsClient.KeyCount() != 0 || len(ledger) != 0 {
+				t.Errorf("a refused table must not get a key: %d keys, ledger %+v", kmsClient.KeyCount(), ledger)
+			}
+		})
+	}
+}
+
+// A table deleted by hand after it was let go leaves its entry behind. One
+// created under its name is a new table, with nothing of the old one's key.
+func TestEnsure_ANewTableUnderALetGoNameInheritsNoKey(t *testing.T) {
+	client := newFakeDynamoDB()
+	old := metav1.Now()
+	ledger := []depsv1alpha1.ManagedResource{{
+		Type: resourceType, Name: "sessions", ARN: "arn:aws:dynamodb:us-east-1:123456789012:table/old-sessions",
+		State: depsv1alpha1.ManagedResourceStateRelinquished, DeletionPolicy: depsv1alpha1.DeletionPolicyRetain,
+		CreatedAt: old, LastVerifiedAt: &old,
+		KMSKeyARN:          "arn:aws:kms:us-east-1:123456789012:key/old",
+		PreviousKMSKeyARNs: []string{"arn:aws:kms:us-east-1:123456789012:key/older"},
+	}}
+	spec := &depsv1alpha1.DynamoDBSpec{Resources: []depsv1alpha1.DynamoDBTableSpec{{Name: "sessions", PartitionKey: "id"}}}
+
+	ledger, err := Ensure(context.Background(), client, nil, nil, "default", "checkout-service", "uid-1", spec, ledger, nil, nil)
+	if err != nil {
+		t.Fatalf("Ensure() error = %v", err)
+	}
+
+	entry, _ := status.FindManagedResource(ledger, resourceType, "sessions")
+	if entry.State != depsv1alpha1.ManagedResourceStateCreating || entry.ARN == "arn:aws:dynamodb:us-east-1:123456789012:table/old-sessions" {
+		t.Fatalf("entry = %+v, want the new table Creating", entry)
+	}
+	if entry.KMSKeyARN != "" || len(entry.PreviousKMSKeyARNs) != 0 {
+		t.Errorf("new table's entry holds keys %q and %v, want none", entry.KMSKeyARN, entry.PreviousKMSKeyARNs)
+	}
+}
+
 func TestEnsure_CorrectsKMSKeyDriftOnActiveTable(t *testing.T) {
 	client := newFakeDynamoDB()
 	kmsClient := kmstest.NewFakeKMSClient()
@@ -195,6 +258,7 @@ func TestEnsure_CorrectsKMSKeyDriftOnActiveTable(t *testing.T) {
 		status:       types.TableStatusActive,
 		tags:         map[string]string{cloudctlaws.OwnerTagKey: cloudctlaws.OwnerTagValue("default", "checkout-service"), cloudctlaws.OwnerUIDTagKey: "uid-1"},
 		partitionKey: "id",
+		billingMode:  types.BillingModePayPerRequest,
 	}
 	spec := &depsv1alpha1.DynamoDBSpec{Resources: []depsv1alpha1.DynamoDBTableSpec{
 		{Name: "sessions", PartitionKey: "id", Encryption: &depsv1alpha1.EncryptionSpec{Enabled: true}},
@@ -208,6 +272,47 @@ func TestEnsure_CorrectsKMSKeyDriftOnActiveTable(t *testing.T) {
 	keyEntry, _ := status.FindManagedResource(ledger, "kms", kms.DedicatedKeyLedgerName("dynamodb", "sessions"))
 	if client.tables[tableName].kmsKeyARN != keyEntry.ARN {
 		t.Errorf("expected drift correction to set the table's KMS key to %q, got %q", keyEntry.ARN, client.tables[tableName].kmsKeyARN)
+	}
+}
+
+// Each UpdateTable leaves the table UPDATING, and DynamoDB refuses another
+// until it is ACTIVE, so three corrections take a pass each and none fails.
+func TestEnsure_CorrectionsToATableGoOneUpdatePerPass(t *testing.T) {
+	client := newFakeDynamoDB()
+	client.updatesTakeTime = true
+	kmsClient := kmstest.NewFakeKMSClient()
+	tableName := cloudctlaws.ResourceName("default", "checkout-service", "dynamodb", "sessions", 255)
+	client.tables[tableName] = &fakeTable{
+		arn:          "arn:aws:dynamodb:us-east-1:123456789012:table/" + tableName,
+		status:       types.TableStatusActive,
+		tags:         map[string]string{cloudctlaws.OwnerTagKey: cloudctlaws.OwnerTagValue("default", "checkout-service"), cloudctlaws.OwnerUIDTagKey: "uid-1"},
+		partitionKey: "id",
+		billingMode:  types.BillingModeProvisioned,
+	}
+	spec := &depsv1alpha1.DynamoDBSpec{Resources: []depsv1alpha1.DynamoDBTableSpec{
+		{Name: "sessions", PartitionKey: "id", DeletionProtection: aws.Bool(true), Encryption: &depsv1alpha1.EncryptionSpec{Enabled: true}},
+	}}
+
+	var ledger []depsv1alpha1.ManagedResource
+	for pass := 1; pass <= 3; pass++ {
+		var err error
+		ledger, err = Ensure(context.Background(), client, kmsClient, nil, "default", "checkout-service", "uid-1", spec, ledger, nil, nil)
+		if err != nil {
+			t.Fatalf("pass %d: Ensure() error = %v", pass, err)
+		}
+		if client.updateTableCalls != pass {
+			t.Fatalf("pass %d: %d UpdateTable calls so far, want %d", pass, client.updateTableCalls, pass)
+		}
+		client.tables[tableName].status = types.TableStatusActive
+	}
+
+	table := client.tables[tableName]
+	keyEntry, _ := status.FindManagedResource(ledger, "kms", kms.DedicatedKeyLedgerName("dynamodb", "sessions"))
+	if table.billingMode != types.BillingModePayPerRequest || !table.deletionProtection || table.kmsKeyARN != keyEntry.ARN {
+		t.Errorf("table = billing %s, protection %v, key %q; want all three corrected", table.billingMode, table.deletionProtection, table.kmsKeyARN)
+	}
+	if _, err := Ensure(context.Background(), client, kmsClient, nil, "default", "checkout-service", "uid-1", spec, ledger, nil, nil); err != nil || client.updateTableCalls != 3 {
+		t.Errorf("a table in line with the spec: err %v, %d UpdateTable calls, want none more", err, client.updateTableCalls)
 	}
 }
 

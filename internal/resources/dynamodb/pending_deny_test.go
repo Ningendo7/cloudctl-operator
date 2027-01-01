@@ -510,3 +510,62 @@ func TestCleanup_ATableLetGoLosesADenyTheLedgerDoesNotRecord(t *testing.T) {
 		t.Errorf("the table was not let go: tags %v", table.tags)
 	}
 }
+
+// The pass that adds the deny loses its status write, and the table is then
+// declared again: the ledger shows nothing pending, but the deny goes.
+func TestCleanup_ADenyWhoseStatusWriteWasLostIsLiftedWhenTheTableIsDeclaredAgain(t *testing.T) {
+	fake := newFakeDynamoDB()
+	calls := awsCalls{}
+	client := countingDynamoDBAPI{client: fake, calls: calls}
+	ledger := setupTable(t, fake, "default", "checkout-service", "sessions", depsv1alpha1.DeletionPolicyDelete, false)
+	table := onlyTable(t, fake)
+	declared := &depsv1alpha1.DynamoDBSpec{Resources: []depsv1alpha1.DynamoDBTableSpec{{Name: "sessions", PartitionKey: "id", DeletionPolicy: depsv1alpha1.DeletionPolicyDelete}}}
+	var denies PendingDenies
+	cleanup := func(spec *depsv1alpha1.DynamoDBSpec, recordEvent func(string, string, string)) {
+		t.Helper()
+		clear(calls)
+		if _, _, err := CleanupWith(context.Background(), client, "default", "checkout-service", "uid-1", spec, slices.Clone(ledger), false, false, recordEvent, &denies); err != nil {
+			t.Fatalf("CleanupWith() error = %v", err)
+		}
+	}
+
+	cleanup(&depsv1alpha1.DynamoDBSpec{}, nil) // its ledger is never written back
+	if table.policy == "" {
+		t.Fatal("setup: expected the undeclared table to get the deny")
+	}
+
+	recordEvent, events := newEventCollector()
+	cleanup(declared, recordEvent)
+	if table.policy != "" {
+		t.Errorf("a declared table must accept writes again, policy: %s", table.policy)
+	}
+	if got := countReason(*events, "PendingDeletionDenyLifted"); got != 1 {
+		t.Errorf("expected one PendingDeletionDenyLifted event, got %+v", *events)
+	}
+
+	cleanup(declared, nil)
+	if calls["GetResourcePolicy"] != 0 {
+		t.Errorf("once lifted, a pass read the table's policy %d times", calls["GetResourcePolicy"])
+	}
+}
+
+func TestPendingDenies_AreForgottenAfterTheTrustWindow(t *testing.T) {
+	var denies PendingDenies
+	denies.record("arn:old")
+	denies.added.Store("arn:old", time.Now().Add(-status.TrustWindow-time.Second))
+	if denies.mayBeUnrecorded("arn:old") {
+		t.Error("a deny older than the trust window is left to the ownership check")
+	}
+	denies.record("arn:new")
+	if _, kept := denies.added.Load("arn:old"); kept {
+		t.Error("an expired record was kept")
+	}
+	if !denies.mayBeUnrecorded("arn:new") {
+		t.Error("a deny just added must be remembered")
+	}
+	var none *PendingDenies
+	none.record("arn:new")
+	if none.mayBeUnrecorded("arn:new") {
+		t.Error("a nil PendingDenies remembers nothing")
+	}
+}

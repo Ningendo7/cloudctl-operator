@@ -80,9 +80,13 @@ type fakeTable struct {
 type fakeDynamoDB struct {
 	tables map[string]*fakeTable // keyed by table name
 
-	createTableErr             error
-	describeTableErr           error
-	updateTableErr             error
+	createTableErr   error
+	describeTableErr error
+	updateTableErr   error
+	// updatesTakeTime leaves a table UPDATING after an UpdateTable and
+	// refuses another until the test sets it ACTIVE, as DynamoDB does.
+	updatesTakeTime            bool
+	updateTableCalls           int
 	updateContinuousBackupsErr error
 	listTagsOfResourceErr      error
 
@@ -178,6 +182,13 @@ func (f *fakeDynamoDB) UpdateTable(_ context.Context, in *dynamodb.UpdateTableIn
 	t, ok := f.tables[*in.TableName]
 	if !ok {
 		return nil, &types.ResourceNotFoundException{}
+	}
+	f.updateTableCalls++
+	if f.updatesTakeTime {
+		if t.status == types.TableStatusUpdating {
+			return nil, &fakeAWSError{code: "ResourceInUseException", fault: smithy.FaultClient}
+		}
+		t.status = types.TableStatusUpdating
 	}
 	if in.BillingMode != "" {
 		t.billingMode = in.BillingMode

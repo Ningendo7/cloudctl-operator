@@ -138,27 +138,9 @@ func ensureQueue(
 	checkpoint status.Checkpoint,
 	recordEvent status.EventRecorder,
 ) ([]depsv1alpha1.ManagedResource, error) {
-	var kmsKeyARN *string
-	if q.Encryption != nil {
-		if q.Encryption.KMSKeyRef != "" {
-			arn, ok := kms.SharedKeyARN(ledger, q.Encryption.KMSKeyRef)
-			if !ok {
-				return ledger, &cloudctlaws.ReconcileError{
-					Err:           fmt.Errorf("encryption.kmsKeyRef %q is not ready yet - declare it under kms.resources", q.Encryption.KMSKeyRef),
-					Retryable:     true,
-					WakesOnChange: true,
-				}
-			}
-			kmsKeyARN = &arn
-		}
-		if q.Encryption.Enabled {
-			arn, updatedLedger, err := kms.EnsureDedicatedKey(ctx, kmsClient, namespace, crName, crUID, resourceType, q.Name, q.DeletionPolicy, ledger, checkpoint, recordEvent)
-			ledger = updatedLedger
-			if err != nil {
-				return ledger, fmt.Errorf("encryption key: %w", err)
-			}
-			kmsKeyARN = &arn
-		}
+	kmsKeyARN, ledger, err := resolveQueueKey(ctx, awsClient, kmsClient, namespace, crName, crUID, q, ledger, checkpoint, recordEvent)
+	if err != nil {
+		return ledger, err
 	}
 
 	checkAdoptedKey := kms.AdoptedKeyCheck(kmsClient, kmsKeyARN)
@@ -252,6 +234,76 @@ func ensureQueue(
 		return ledger, fmt.Errorf("resolving queue name for subscription management: %w", err)
 	}
 	return EnsureSubscriptions(ctx, snsClient, awsClient, k8sClient, namespace, crName, queueName, queueURL, entry.ARN, q.SubscribesTo, ledger, recordEvent)
+}
+
+// resolveQueueKey returns the key the queue and its DLQ are encrypted with: a
+// shared one from the ledger, or a dedicated one created for them. The ledger
+// returned is current even on error.
+func resolveQueueKey(
+	ctx context.Context,
+	awsClient sqsAPI,
+	kmsClient cloudctlaws.KMSClient,
+	namespace, crName, crUID string,
+	q depsv1alpha1.SQSQueueSpec,
+	ledger []depsv1alpha1.ManagedResource,
+	checkpoint status.Checkpoint,
+	recordEvent status.EventRecorder,
+) (*string, []depsv1alpha1.ManagedResource, error) {
+	if q.Encryption == nil {
+		return nil, ledger, nil
+	}
+	var kmsKeyARN *string
+	if q.Encryption.KMSKeyRef != "" {
+		arn, ok := kms.SharedKeyARN(ledger, q.Encryption.KMSKeyRef)
+		if !ok {
+			return nil, ledger, &cloudctlaws.ReconcileError{
+				Err:           fmt.Errorf("encryption.kmsKeyRef %q is not ready yet - declare it under kms.resources", q.Encryption.KMSKeyRef),
+				Retryable:     true,
+				WakesOnChange: true,
+			}
+		}
+		kmsKeyARN = &arn
+	}
+	if q.Encryption.Enabled {
+		if kms.DedicatedKeyWaitsForOwnership(ledger, resourceType, q.Name) {
+			if err := checkQueuesOwnable(ctx, awsClient, namespace, crName, crUID, q); err != nil {
+				return nil, ledger, err
+			}
+		}
+		arn, updated, err := kms.EnsureDedicatedKey(ctx, kmsClient, namespace, crName, crUID, resourceType, q.Name, q.DeletionPolicy, ledger, checkpoint, recordEvent)
+		if err != nil {
+			return nil, updated, fmt.Errorf("encryption key: %w", err)
+		}
+		ledger = updated
+		kmsKeyARN = &arn
+	}
+	return kmsKeyARN, ledger, nil
+}
+
+// checkQueuesOwnable returns the refusal ensureQueue would give an existing
+// queue or DLQ of q, or nil when each is missing or may be taken over.
+func checkQueuesOwnable(ctx context.Context, awsClient sqsAPI, namespace, crName, crUID string, q depsv1alpha1.SQSQueueSpec) error {
+	names := []string{cloudctlaws.QueueName(namespace, crName, q.FIFO, q.Name)}
+	if q.DLQ {
+		names = append(names, cloudctlaws.QueueName(namespace, crName, q.FIFO, q.Name, "dlq"))
+	}
+	for _, queueName := range names {
+		out, err := awsClient.GetQueueUrl(ctx, &sqs.GetQueueUrlInput{QueueName: &queueName})
+		if _, ok := errors.AsType[*types.QueueDoesNotExist](err); ok {
+			continue
+		}
+		if err != nil {
+			return wrapAWSError(err, "looking up queue")
+		}
+		tags, err := awsClient.ListQueueTags(ctx, &sqs.ListQueueTagsInput{QueueUrl: out.QueueUrl})
+		if err != nil {
+			return wrapAWSError(err, "reading queue tags")
+		}
+		if _, err := cloudctlaws.CheckExistingOwnership(ctx, "queue", queueName, tags.Tags, namespace, crName, crUID, q.Adopt); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // ensureSingleQueue creates the named queue if it doesn't exist (tagging is

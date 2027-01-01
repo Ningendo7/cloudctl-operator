@@ -79,6 +79,24 @@ func Cleanup(
 	forceDeleteAll bool,
 	recordEvent status.EventRecorder,
 ) (updatedLedger []depsv1alpha1.ManagedResource, results []CleanupResult, err error) {
+	return CleanupWith(ctx, client, namespace, crName, crUID, spec, ledger, deleting, forceDeleteAll, recordEvent, nil)
+}
+
+// CleanupWith is Cleanup with the denies this process added, so one the
+// ledger lost is lifted when its table is declared again.
+func CleanupWith(
+	ctx context.Context,
+	client dynamodbAPI,
+	namespace,
+	crName,
+	crUID string,
+	spec *depsv1alpha1.DynamoDBSpec,
+	ledger []depsv1alpha1.ManagedResource,
+	deleting bool,
+	forceDeleteAll bool,
+	recordEvent status.EventRecorder,
+	denies *PendingDenies,
+) (updatedLedger []depsv1alpha1.ManagedResource, results []CleanupResult, err error) {
 	declared := map[string]bool{}
 	if spec != nil && !deleting {
 		for _, t := range spec.Resources {
@@ -86,7 +104,7 @@ func Cleanup(
 		}
 	}
 
-	c := &tableCleaner{client: client, namespace: namespace, crName: crName, crUID: crUID, forceDeleteAll: forceDeleteAll, recordEvent: recordEvent}
+	c := &tableCleaner{client: client, namespace: namespace, crName: crName, crUID: crUID, forceDeleteAll: forceDeleteAll, recordEvent: recordEvent, denies: denies}
 	updatedLedger = ledger
 	var firstErr error
 	for _, entry := range ledger {
@@ -117,17 +135,19 @@ type tableCleaner struct {
 	namespace, crName, crUID string
 	forceDeleteAll           bool
 	recordEvent              status.EventRecorder
+	denies                   *PendingDenies
 }
 
 // restoreDeclared cancels a pending deletion for a table that is declared
 // again, and lifts the write-blocking policy from it.
 func (c *tableCleaner) restoreDeclared(ctx context.Context, entry depsv1alpha1.ManagedResource, ledger []depsv1alpha1.ManagedResource) ([]depsv1alpha1.ManagedResource, error) {
 	if entry.PendingDeletionSince == nil {
-		return ledger, nil
+		return ledger, c.liftUnrecordedDeny(ctx, entry)
 	}
 	if err := removePendingDeletionDeny(ctx, c.client, entry.ARN); err != nil {
 		return ledger, err
 	}
+	c.denies.forget(entry.ARN)
 	cleared := entry
 	cleared.PendingDeletionSince = nil
 	cleared.LastEmptyCheckAt = nil
@@ -136,6 +156,24 @@ func (c *tableCleaner) restoreDeclared(ctx context.Context, entry depsv1alpha1.M
 		c.recordEvent("Normal", "TableDeletionCancelled", fmt.Sprintf("Canceled pending deletion of table %s (%s); resource reappeared in spec", entry.Name, entry.ARN))
 	}
 	return ledger, nil
+}
+
+// liftUnrecordedDeny removes a deny this process added to a declared table
+// whose ledger entry doesn't show the pending deletion.
+func (c *tableCleaner) liftUnrecordedDeny(ctx context.Context, entry depsv1alpha1.ManagedResource) error {
+	if !c.denies.mayBeUnrecorded(entry.ARN) {
+		return nil
+	}
+	lifted, err := liftPendingDeletionDeny(ctx, c.client, entry.ARN)
+	if err != nil {
+		return err
+	}
+	c.denies.forget(entry.ARN)
+	if lifted && c.recordEvent != nil {
+		c.recordEvent("Normal", "PendingDeletionDenyLifted", fmt.Sprintf(
+			"Removed the deletion block (policy statement %s) from DynamoDB table %s, which is declared", pendingDeletionDenySid, entry.ARN))
+	}
+	return nil
 }
 
 // retain lets go of an undeclared table whose policy is not Delete, and
@@ -251,6 +289,7 @@ func (c *tableCleaner) gateOnEmpty(ctx context.Context, entry depsv1alpha1.Manag
 		// Never delete on the same pass a table is first noticed. Deny the
 		// writes that add data first, so what is emptied stays empty, and hold
 		// for the quiet window.
+		c.denies.record(entry.ARN)
 		if err := addPendingDeletionDeny(ctx, c.client, entry.ARN); err != nil {
 			return ledger, results, false, err
 		}

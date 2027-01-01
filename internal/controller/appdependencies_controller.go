@@ -39,6 +39,7 @@ import (
 	"github.com/Ningendo7/cloudctl-operator/internal/controller/predicates"
 	"github.com/Ningendo7/cloudctl-operator/internal/controller/watches"
 	"github.com/Ningendo7/cloudctl-operator/internal/resources/alarms"
+	"github.com/Ningendo7/cloudctl-operator/internal/resources/dynamodb"
 	"github.com/Ningendo7/cloudctl-operator/internal/resources/serviceaccount"
 	"github.com/Ningendo7/cloudctl-operator/internal/status"
 )
@@ -89,6 +90,8 @@ type AppDependenciesReconciler struct {
 	// alarmOwnerChecks remembers which alarms were found to be their CR's,
 	// and when.
 	alarmOwnerChecks alarms.OwnerChecks
+	// dynamodbDenies remembers the tables this process denied writes to.
+	dynamodbDenies dynamodb.PendingDenies
 }
 
 const defaultMaxConcurrentReconciles = 5
