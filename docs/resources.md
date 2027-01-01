@@ -333,7 +333,7 @@ spec:
 | Field | Notes |
 |---|---|
 | `enabled` | One switch for the whole CR — a team declaring resources together almost always wants uniform alerting across them. |
-| `snsTopicRef` | Points at an SNS topic to notify when an alarm fires or clears, resolved through the same `sharedWith`/`consumes` authorization as any other cross-CR reference — the topic's owner must list this CR in its `sharedWith`. Left unset, alarms are still created (visible in CloudWatch, e.g. for a dashboard) but have no actions, so nothing pages anyone. |
+| `snsTopicRef` | Points at an SNS topic to notify when an alarm fires or clears, resolved through the same `sharedWith`/`consumes` authorization as any other cross-CR reference — the topic's owner must list this CR in its `sharedWith`. Left unset, alarms are still created (visible in CloudWatch, e.g. for a dashboard) but have no actions, so nothing pages anyone. While the reference doesn't resolve, existing alarms lose their actions, new ones aren't created, and `AlarmsReady` is false. |
 
 What gets created, per resource type:
 

@@ -399,35 +399,48 @@ func cleanupQueueSubscriptions(
 		if !hasSubscriptionEntries(ledger, queueName) {
 			continue
 		}
-		urlOut, uErr := sqsClient.GetQueueUrl(ctx, &sqs.GetQueueUrlInput{QueueName: &queueName})
-		queueURL := ""
-		var gone *types.QueueDoesNotExist
-		switch {
-		case uErr == nil:
-			queueURL = *urlOut.QueueUrl
-		case errors.As(uErr, &gone):
-			// SNS keeps a queue's subscriptions after the queue is deleted,
-			// and every publish to the topic then fails delivery for them.
-			// They are torn down by ARN, with no queue policy to edit.
-		default:
-			if firstErr == nil {
-				firstErr = wrapAWSError(uErr, fmt.Sprintf("resolving queue URL to tear down the subscriptions of %q", queueName))
-			}
-			continue
-		}
-
 		subscribesTo, stillDeclared := subscribesToByName[entry.Name]
 		if !stillDeclared {
 			subscribesTo = nil // tear down every subscription this queue has
 		}
 
 		var subErr error
-		ledger, subErr = CleanupSubscriptions(ctx, snsClient, sqsClient, k8sClient, namespace, crName, queueName, queueURL, subscribesTo, ledger, recordEvent)
+		ledger, subErr = cleanupSubscriptions(ctx, snsClient, sqsClient, k8sClient, namespace, crName, queueName,
+			queueURLOnce(ctx, sqsClient, queueName), subscribesTo, ledger, recordEvent)
 		if subErr != nil && firstErr == nil {
 			firstErr = subErr
 		}
 	}
 	return ledger, firstErr
+}
+
+// queueURLOnce resolves the queue's URL on first use, for tearing down its
+// subscriptions. A queue that is gone resolves to "": SNS keeps a queue's
+// subscriptions after the queue is deleted, and every publish to the topic
+// then fails delivery for them. They are torn down by ARN, with no queue
+// policy to edit.
+func queueURLOnce(ctx context.Context, sqsClient sqsAPI, queueName string) func() (string, error) {
+	var (
+		resolved bool
+		queueURL string
+		err      error
+	)
+	return func() (string, error) {
+		if resolved {
+			return queueURL, err
+		}
+		resolved = true
+		out, uErr := sqsClient.GetQueueUrl(ctx, &sqs.GetQueueUrlInput{QueueName: &queueName})
+		var gone *types.QueueDoesNotExist
+		switch {
+		case uErr == nil:
+			queueURL = *out.QueueUrl
+		case errors.As(uErr, &gone):
+		default:
+			err = wrapAWSError(uErr, fmt.Sprintf("resolving queue URL to tear down the subscriptions of %q", queueName))
+		}
+		return queueURL, err
+	}
 }
 
 func pendingDeletionReason(since time.Time) CleanupReason {

@@ -21,6 +21,7 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -451,6 +452,79 @@ func TestEnsure_SnsTopicRefWiresAlarmActionsWhenAuthorized(t *testing.T) {
 	}
 }
 
+// A topic that stops resolving may be deleted, or another team's this CR may
+// no longer publish to. The alarms are kept and stop naming it, and come back
+// to it once it resolves again.
+func TestEnsure_AlarmsStopNotifyingATopicThatNoLongerResolves(t *testing.T) {
+	client := newFakeCloudWatch()
+	producer := &depsv1alpha1.AppDependencies{
+		Namespace: "platform", Name: "platform-alerts",
+		Spec: depsv1alpha1.AppDependenciesSpec{
+			SNS: &depsv1alpha1.SNSSpec{Resources: []depsv1alpha1.SNSTopicSpec{
+				{Name: "pagerduty-bridge", SharedWith: []depsv1alpha1.SharedWithEntry{{Namespace: "default", Name: "checkout-service"}}},
+			}},
+		},
+		Status: depsv1alpha1.AppDependenciesStatus{ManagedResources: []depsv1alpha1.ManagedResource{
+			{Type: "sns", Name: "pagerduty-bridge", ARN: "arn:aws:sns:us-east-1:123456789012:pagerduty-bridge"},
+		}},
+	}
+	k8sClient := fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(producer).Build()
+	alarmsSpec := &depsv1alpha1.AlarmsSpec{Enabled: true, SnsTopicRef: &depsv1alpha1.ConsumeRef{
+		Namespace: "platform", Name: "platform-alerts", ResourceName: "pagerduty-bridge",
+	}}
+	ensure := func(queues ...string) error {
+		spec := &depsv1alpha1.SQSSpec{}
+		for _, q := range queues {
+			spec.Resources = append(spec.Resources, depsv1alpha1.SQSQueueSpec{Name: q})
+		}
+		return ensureAlarms(context.Background(), client, k8sClient, "default", "checkout-service", "uid-1", testRegion, testAccountID, alarmsSpec, spec, nil, nil)
+	}
+	ageAlarm := func(queue string) *fakeAlarm {
+		return client.alarms[cloudctlaws.ResourceName("default", "checkout-service", "sqs", cloudctlaws.DerivedKey(queue, sqsAgeAlarmSuffix), alarmNameMaxLen)]
+	}
+	setShared := func(shared []depsv1alpha1.SharedWithEntry) {
+		t.Helper()
+		var current depsv1alpha1.AppDependencies
+		if err := k8sClient.Get(context.Background(), ctrlclient.ObjectKey{Namespace: "platform", Name: "platform-alerts"}, &current); err != nil {
+			t.Fatal(err)
+		}
+		current.Spec.SNS.Resources[0].SharedWith = shared
+		if err := k8sClient.Update(context.Background(), &current); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := ensure("orders"); err != nil {
+		t.Fatalf("Ensure() error = %v", err)
+	}
+	if len(ageAlarm("orders").input.AlarmActions) != 1 {
+		t.Fatal("setup: the alarm doesn't notify the topic")
+	}
+
+	setShared(nil)
+	err := ensure("orders", "invoices")
+	var reconcileErr *cloudctlaws.ReconcileError
+	if !errors.As(err, &reconcileErr) || !reconcileErr.Retryable || !strings.Contains(err.Error(), "notify nothing") {
+		t.Fatalf("expected a retryable error saying the alarms notify nothing, got %v", err)
+	}
+	if alarm := ageAlarm("orders"); alarm == nil || len(alarm.input.AlarmActions) != 0 || len(alarm.input.OKActions) != 0 {
+		t.Errorf("expected the alarm kept with no actions, got %+v", alarm)
+	}
+	if ageAlarm("invoices") != nil {
+		t.Error("an alarm was created without the topic it was declared with")
+	}
+
+	setShared([]depsv1alpha1.SharedWithEntry{{Namespace: "default", Name: "checkout-service"}})
+	if err := ensure("orders", "invoices"); err != nil {
+		t.Fatalf("Ensure() once shared again error = %v", err)
+	}
+	for _, q := range []string{"orders", "invoices"} {
+		if alarm := ageAlarm(q); alarm == nil || len(alarm.input.AlarmActions) != 1 {
+			t.Errorf("%s: expected the alarm to notify the topic again, got %+v", q, alarm)
+		}
+	}
+}
+
 func TestCleanup_RemovesEveryOwnedAlarmForThisCR(t *testing.T) {
 	client := newFakeCloudWatch()
 	spec := &depsv1alpha1.SQSSpec{Resources: []depsv1alpha1.SQSQueueSpec{{Name: "orders"}}}
@@ -650,10 +724,46 @@ func TestAlarmARNs_NoneWhenAlarmsAreNotEnabled(t *testing.T) {
 
 // expireOwnerChecks makes every alarm's tags due to be read again.
 func expireOwnerChecks(checks *OwnerChecks) {
-	checks.checked.Range(func(key, _ any) bool {
-		checks.checked.Store(key, time.Now().Add(-2*status.TrustWindow))
-		return true
-	})
+	for _, m := range []*sync.Map{&checks.checked, &checks.foreign} {
+		m.Range(func(key, _ any) bool {
+			m.Store(key, time.Now().Add(-2*status.TrustWindow))
+			return true
+		})
+	}
+}
+
+// CR "api"'s name prefix matches every alarm of CR "api-worker". Their tags
+// say whose they are, and that is read once per trust window, not every pass.
+func TestEnsure_AnotherCRsAlarmsUnderThePrefixAreReadOncePerTrustWindow(t *testing.T) {
+	client := newFakeCloudWatch()
+	enabled := &depsv1alpha1.AlarmsSpec{Enabled: true}
+	spec := &depsv1alpha1.AppDependenciesSpec{Alarms: enabled, SQS: &depsv1alpha1.SQSSpec{Resources: []depsv1alpha1.SQSQueueSpec{{Name: "orders"}}}}
+	if _, err := Ensure(context.Background(), client, nil, "default", "api-worker", "worker-uid", testRegion, testAccountID, spec, nil, &OwnerChecks{}); err != nil {
+		t.Fatalf("Ensure() (api-worker) error = %v", err)
+	}
+	none := &depsv1alpha1.AppDependenciesSpec{}
+	pass := func() int {
+		t.Helper()
+		before := client.listTagsCalls
+		if _, err := Ensure(context.Background(), client, nil, "default", "api", "api-uid", testRegion, testAccountID, none, nil, &client.checks); err != nil {
+			t.Fatalf("Ensure() (api) error = %v", err)
+		}
+		return client.listTagsCalls - before
+	}
+
+	if got := pass(); got != 1 {
+		t.Fatalf("first pass: tag reads = %d, want 1", got)
+	}
+	if got := pass(); got != 0 {
+		t.Errorf("second pass: tag reads = %d, want none within the trust window", got)
+	}
+	expireOwnerChecks(&client.checks)
+	if got := pass(); got != 1 {
+		t.Errorf("after the trust window: tag reads = %d, want 1", got)
+	}
+	if len(client.alarms) != 1 {
+		t.Errorf("alarms = %d, want api-worker's kept", len(client.alarms))
+	}
 }
 
 // An alarm left by an earlier CR of the same name matches what this CR would
