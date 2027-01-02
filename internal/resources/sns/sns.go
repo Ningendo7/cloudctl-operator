@@ -130,7 +130,7 @@ func ensureTopicExists(
 	topicName := cloudctlaws.TopicName(namespace, crName, t.FIFO, t.Name)
 	topicArn := cloudctlaws.TopicARN(region, accountID, topicName)
 
-	kmsKeyARN, ledger, err := resolveTopicKey(ctx, kmsClient, namespace, crName, crUID, t, ledger, checkpoint, recordEvent)
+	kmsKeyARN, ledger, err := resolveTopicKey(ctx, awsClient, kmsClient, namespace, crName, crUID, topicName, topicArn, t, ledger, checkpoint, recordEvent)
 	if err != nil {
 		return ledger, err
 	}
@@ -185,8 +185,9 @@ func ensureTopicExists(
 // current even on error.
 func resolveTopicKey(
 	ctx context.Context,
+	awsClient snsAPI,
 	kmsClient cloudctlaws.KMSClient,
-	namespace, crName, crUID string,
+	namespace, crName, crUID, topicName, topicArn string,
 	t depsv1alpha1.SNSTopicSpec,
 	ledger []depsv1alpha1.ManagedResource,
 	checkpoint status.Checkpoint,
@@ -207,6 +208,11 @@ func resolveTopicKey(
 		kmsKeyARN = &arn
 	}
 	if t.Encryption.Enabled {
+		if kms.DedicatedKeyWaitsForOwnership(ledger, resourceType, t.Name) {
+			if err := checkTopicOwnable(ctx, awsClient, namespace, crName, crUID, topicName, topicArn, t.Adopt); err != nil {
+				return nil, ledger, err
+			}
+		}
 		arn, updated, keyErr := kms.EnsureDedicatedKey(ctx, kmsClient, namespace, crName, crUID, resourceType, t.Name, t.DeletionPolicy, ledger, checkpoint, recordEvent)
 		if keyErr != nil {
 			return nil, updated, fmt.Errorf("encryption key: %w", keyErr)
@@ -215,6 +221,20 @@ func resolveTopicKey(
 		kmsKeyARN = &arn
 	}
 	return kmsKeyARN, ledger, nil
+}
+
+// checkTopicOwnable returns the refusal ensureTopicExists would give an
+// existing topic, or nil when the topic is missing or may be taken over.
+func checkTopicOwnable(ctx context.Context, awsClient snsAPI, namespace, crName, crUID, topicName, topicArn string, adopt bool) error {
+	out, err := awsClient.ListTagsForResource(ctx, &sns.ListTagsForResourceInput{ResourceArn: &topicArn})
+	if _, ok := errors.AsType[*types.ResourceNotFoundException](err); ok {
+		return nil
+	}
+	if err != nil {
+		return wrapAWSError(err, "looking up topic")
+	}
+	_, err = cloudctlaws.CheckExistingOwnership(ctx, "topic", topicName, tagsToMap(out.Tags), namespace, crName, crUID, adopt)
+	return err
 }
 
 // ensureWithinTrust handles a topic whose ownership was verified recently.

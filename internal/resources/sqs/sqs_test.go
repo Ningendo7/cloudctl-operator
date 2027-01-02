@@ -141,6 +141,39 @@ func TestEnsure_ProvisionsDedicatedKeyWhenEncryptionEnabled(t *testing.T) {
 	}
 }
 
+func TestEnsure_ARefusedQueueGetsNoDedicatedKey(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		queue string
+	}{
+		{"main queue", cloudctlaws.ResourceName("default", "checkout-service", "sqs", "orders", 80)},
+		{"dlq", cloudctlaws.DerivedResourceName("default", "checkout-service", "sqs", 80, "orders", "dlq")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := newFakeSQS()
+			kmsClient := kmstest.NewFakeKMSClient()
+			client.queues[tc.queue] = &fakeQueue{
+				url:        "https://sqs.us-east-1.amazonaws.com/123456789012/" + tc.queue,
+				arn:        "arn:aws:sqs:us-east-1:123456789012:" + tc.queue,
+				tags:       map[string]string{cloudctlaws.OwnerTagKey: cloudctlaws.OwnerTagValue("default", "other-service")},
+				attributes: map[string]string{},
+			}
+			spec := &depsv1alpha1.SQSSpec{Resources: []depsv1alpha1.SQSQueueSpec{
+				{Name: "orders", DLQ: true, Encryption: &depsv1alpha1.EncryptionSpec{Enabled: true}},
+			}}
+
+			ledger, err := Ensure(context.Background(), client, kmsClient, nil, nil, "default", "checkout-service", "uid-1", spec, nil, nil, nil)
+			var reconcileErr *cloudctlaws.ReconcileError
+			if !errors.As(err, &reconcileErr) || reconcileErr.Reason != reasons.OwnedByAnotherCR {
+				t.Fatalf("expected reason %s, got %v", reasons.OwnedByAnotherCR, err)
+			}
+			if kmsClient.KeyCount() != 0 || len(ledger) != 0 {
+				t.Errorf("a refused queue must not get a key: %d keys, ledger %+v", kmsClient.KeyCount(), ledger)
+			}
+		})
+	}
+}
+
 func TestEnsure_DLQSharesMainQueuesDedicatedKey(t *testing.T) {
 	client := newFakeSQS()
 	kmsClient := kmstest.NewFakeKMSClient()

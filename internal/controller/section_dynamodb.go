@@ -29,9 +29,9 @@ func dynamodbSection(r *AppDependenciesReconciler, original *depsv1alpha1.AppDep
 			)
 			cr.Status.ManagedResources = ledger
 
-			ledger, _, cleanupErr := dynamodb.Cleanup(
+			ledger, _, cleanupErr := dynamodb.CleanupWith(
 				ctx, r.AWSClients.DynamoDB, cr.Namespace, cr.Name, string(cr.UID),
-				cr.Spec.DynamoDB, cr.Status.ManagedResources, false, false, eventRecorderFor(r, cr),
+				cr.Spec.DynamoDB, cr.Status.ManagedResources, false, false, eventRecorderFor(r, cr), &r.dynamodbDenies,
 			)
 			cr.Status.ManagedResources = ledger
 

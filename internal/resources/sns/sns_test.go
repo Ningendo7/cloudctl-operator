@@ -102,6 +102,26 @@ func TestEnsure_ProvisionsDedicatedKeyWhenEncryptionEnabled(t *testing.T) {
 	}
 }
 
+func TestEnsure_ARefusedTopicGetsNoDedicatedKey(t *testing.T) {
+	client := newFakeSNS()
+	kmsClient := kmstest.NewFakeKMSClient()
+	topicName := cloudctlaws.ResourceName("default", "checkout-service", "sns", "events", 256)
+	topicArn := cloudctlaws.TopicARN(testRegion, testAccountID, topicName)
+	client.topics[topicArn] = &fakeTopic{arn: topicArn, tags: map[string]string{cloudctlaws.OwnerTagKey: cloudctlaws.OwnerTagValue("default", "other-service")}, attributes: map[string]string{}}
+	spec := &depsv1alpha1.SNSSpec{Resources: []depsv1alpha1.SNSTopicSpec{
+		{Name: "events", Encryption: &depsv1alpha1.EncryptionSpec{Enabled: true}},
+	}}
+
+	ledger, err := Ensure(context.Background(), client, kmsClient, "default", "checkout-service", "uid-1", testRegion, testAccountID, spec, nil, nil, nil)
+	var reconcileErr *cloudctlaws.ReconcileError
+	if !errors.As(err, &reconcileErr) || reconcileErr.Reason != reasons.OwnedByAnotherCR {
+		t.Fatalf("expected reason %s, got %v", reasons.OwnedByAnotherCR, err)
+	}
+	if kmsClient.KeyCount() != 0 || len(ledger) != 0 {
+		t.Errorf("a refused topic must not get a key: %d keys, ledger %+v", kmsClient.KeyCount(), ledger)
+	}
+}
+
 func TestEnsure_CorrectsKmsMasterKeyIdDriftOnExistingTopic(t *testing.T) {
 	client := newFakeSNS()
 	kmsClient := kmstest.NewFakeKMSClient()

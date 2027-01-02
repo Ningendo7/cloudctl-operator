@@ -224,7 +224,7 @@ func (e *ensurer) ensureResource(ctx context.Context, r depsv1alpha1.RDSInstance
 	}
 
 	opts := optionsFor(r, group.arn)
-	ledger, err = e.resolveEncryptionKey(ctx, r, &opts, ledger)
+	ledger, err = e.resolveEncryptionKey(ctx, r, instance, found, &opts, ledger)
 	if err != nil {
 		return ledger, err
 	}
@@ -306,8 +306,9 @@ func optionsFor(r depsv1alpha1.RDSInstanceSpec, sgARN string) instanceOptions {
 }
 
 // resolveEncryptionKey sets the instance's key: a shared one from the
-// ledger, or a dedicated one created for it.
-func (e *ensurer) resolveEncryptionKey(ctx context.Context, r depsv1alpha1.RDSInstanceSpec, opts *instanceOptions, ledger []depsv1alpha1.ManagedResource) ([]depsv1alpha1.ManagedResource, error) {
+// ledger, or a dedicated one created for it. instance and found are what
+// AWS has under the instance's name.
+func (e *ensurer) resolveEncryptionKey(ctx context.Context, r depsv1alpha1.RDSInstanceSpec, instance types.DBInstance, found bool, opts *instanceOptions, ledger []depsv1alpha1.ManagedResource) ([]depsv1alpha1.ManagedResource, error) {
 	if r.Encryption == nil {
 		return ledger, nil
 	}
@@ -324,6 +325,11 @@ func (e *ensurer) resolveEncryptionKey(ctx context.Context, r depsv1alpha1.RDSIn
 		opts.kmsKeyARN = &arn
 	}
 	if r.Encryption.Enabled {
+		if found && kms.DedicatedKeyWaitsForOwnership(ledger, resourceType, r.Name) {
+			if err := checkInstanceOwnable(ctx, e.awsClient, e.namespace, e.crName, e.crUID, instance, r.Adopt); err != nil {
+				return ledger, fmt.Errorf("instance %q: %w", r.Name, err)
+			}
+		}
 		arn, updated, err := kms.EnsureDedicatedKey(ctx, e.kmsClient, e.namespace, e.crName, e.crUID, resourceType, r.Name, r.DeletionPolicy, ledger, e.checkpoint, e.recordEvent)
 		if err != nil {
 			return updated, fmt.Errorf("instance %q: encryption key: %w", r.Name, err)
@@ -332,6 +338,17 @@ func (e *ensurer) resolveEncryptionKey(ctx context.Context, r depsv1alpha1.RDSIn
 		opts.kmsKeyARN = &arn
 	}
 	return ledger, nil
+}
+
+// checkInstanceOwnable returns the refusal ensureInstanceOwnership would give
+// an existing instance, or nil when it may be taken over.
+func checkInstanceOwnable(ctx context.Context, awsClient rdsAPI, namespace, crName, crUID string, instance types.DBInstance, adopt bool) error {
+	tagsOut, err := awsClient.ListTagsForResource(ctx, &rds.ListTagsForResourceInput{ResourceName: instance.DBInstanceArn})
+	if err != nil {
+		return wrapAWSError(err, "reading instance tags")
+	}
+	_, err = cloudctlaws.CheckExistingOwnership(ctx, "instance", aws.ToString(instance.DBInstanceIdentifier), tagsToMap(tagsOut.TagList), namespace, crName, crUID, adopt)
+	return err
 }
 
 // listSubnetGroupGrants fetches every RDSSubnetGroupGrant (cluster-

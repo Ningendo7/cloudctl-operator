@@ -108,6 +108,19 @@ func DedicatedKeyLedgerName(ownerType, resourceName string) string {
 	return cloudctlaws.DedicatedKeyLedgerName(ownerType, resourceName)
 }
 
+// DedicatedKeyWaitsForOwnership reports whether a resource's dedicated key
+// would be created now for a resource the ledger doesn't hold as the CR's.
+// The caller should then check that the resource is missing or may be taken
+// over first: a refused resource would leave a new key that is billed
+// monthly until the resource leaves the spec.
+func DedicatedKeyWaitsForOwnership(ledger []depsv1alpha1.ManagedResource, ownerType, resourceName string) bool {
+	if status.HasManagedResource(ledger, resourceType, DedicatedKeyLedgerName(ownerType, resourceName)) {
+		return false
+	}
+	entry, found := status.FindManagedResource(ledger, ownerType, resourceName)
+	return !found || entry.State == depsv1alpha1.ManagedResourceStateRelinquished
+}
+
 // PinsAKey reports whether an entry needs a KMS key kept: the key stamped on
 // it or one it used before, or for older entries the dedicated key derived
 // from its type and name.

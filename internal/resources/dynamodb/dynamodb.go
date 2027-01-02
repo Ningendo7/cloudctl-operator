@@ -147,32 +147,13 @@ func Ensure(
 		if t.Overrides != nil {
 			opts.billingMode = t.Overrides.BillingMode
 		}
-		if t.Encryption != nil {
-			if t.Encryption.KMSKeyRef != "" {
-				arn, ok := kms.SharedKeyARN(ledger, t.Encryption.KMSKeyRef)
-				if !ok {
-					if firstErr == nil {
-						firstErr = &cloudctlaws.ReconcileError{
-							Err:           fmt.Errorf("table %q: encryption.kmsKeyRef %q is not ready yet - declare it under kms.resources", t.Name, t.Encryption.KMSKeyRef),
-							Retryable:     true,
-							WakesOnChange: true,
-						}
-					}
-					continue
-				}
-				opts.kmsKeyARN = &arn
+		var keyErr error
+		opts.kmsKeyARN, ledger, keyErr = resolveTableKey(ctx, awsClient, kmsClient, namespace, crName, crUID, t, ledger, checkpoint, recordEvent)
+		if keyErr != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("table %q: %w", t.Name, keyErr)
 			}
-			if t.Encryption.Enabled {
-				arn, updatedLedger, err := kms.EnsureDedicatedKey(ctx, kmsClient, namespace, crName, crUID, resourceType, t.Name, t.DeletionPolicy, ledger, checkpoint, recordEvent)
-				ledger = updatedLedger
-				if err != nil {
-					if firstErr == nil {
-						firstErr = fmt.Errorf("table %q: encryption key: %w", t.Name, err)
-					}
-					continue
-				}
-				opts.kmsKeyARN = &arn
-			}
+			continue
 		}
 
 		opts.checkAdoptedKey = kms.AdoptedKeyCheck(kmsClient, opts.kmsKeyARN)
@@ -184,6 +165,69 @@ func Ensure(
 		}
 	}
 	return ledger, firstErr
+}
+
+// resolveTableKey returns the key the table is encrypted with: a shared one
+// from the ledger, or a dedicated one created for it. The ledger returned is
+// current even on error.
+func resolveTableKey(
+	ctx context.Context,
+	awsClient dynamodbAPI,
+	kmsClient cloudctlaws.KMSClient,
+	namespace, crName, crUID string,
+	t depsv1alpha1.DynamoDBTableSpec,
+	ledger []depsv1alpha1.ManagedResource,
+	checkpoint status.Checkpoint,
+	recordEvent status.EventRecorder,
+) (*string, []depsv1alpha1.ManagedResource, error) {
+	if t.Encryption == nil {
+		return nil, ledger, nil
+	}
+	var kmsKeyARN *string
+	if t.Encryption.KMSKeyRef != "" {
+		arn, ok := kms.SharedKeyARN(ledger, t.Encryption.KMSKeyRef)
+		if !ok {
+			return nil, ledger, &cloudctlaws.ReconcileError{
+				Err:           fmt.Errorf("encryption.kmsKeyRef %q is not ready yet - declare it under kms.resources", t.Encryption.KMSKeyRef),
+				Retryable:     true,
+				WakesOnChange: true,
+			}
+		}
+		kmsKeyARN = &arn
+	}
+	if t.Encryption.Enabled {
+		if kms.DedicatedKeyWaitsForOwnership(ledger, resourceType, t.Name) {
+			if err := checkTableOwnable(ctx, awsClient, namespace, crName, crUID, t.Name, t.Adopt); err != nil {
+				return nil, ledger, err
+			}
+		}
+		arn, updated, err := kms.EnsureDedicatedKey(ctx, kmsClient, namespace, crName, crUID, resourceType, t.Name, t.DeletionPolicy, ledger, checkpoint, recordEvent)
+		if err != nil {
+			return nil, updated, fmt.Errorf("encryption key: %w", err)
+		}
+		ledger = updated
+		kmsKeyARN = &arn
+	}
+	return kmsKeyARN, ledger, nil
+}
+
+// checkTableOwnable returns the refusal ensureTable would give an existing
+// table, or nil when the table is missing or may be taken over.
+func checkTableOwnable(ctx context.Context, awsClient dynamodbAPI, namespace, crName, crUID, resourceName string, adopt bool) error {
+	tableName := cloudctlaws.TableName(namespace, crName, resourceName)
+	out, err := awsClient.DescribeTable(ctx, &dynamodb.DescribeTableInput{TableName: &tableName})
+	if _, ok := errors.AsType[*types.ResourceNotFoundException](err); ok {
+		return nil
+	}
+	if err != nil {
+		return wrapAWSError(err, "looking up table")
+	}
+	tags, err := listAllTags(ctx, awsClient, aws.ToString(out.Table.TableArn))
+	if err != nil {
+		return wrapAWSError(err, "reading table tags")
+	}
+	_, err = cloudctlaws.CheckExistingOwnership(ctx, "table", tableName, tagsToMap(tags), namespace, crName, crUID, adopt)
+	return err
 }
 
 func ensureTable(
@@ -463,6 +507,9 @@ func createTable(
 		recordEvent("Normal", "TableCreating", fmt.Sprintf("Creating DynamoDB table %s (waiting for ACTIVE)", *createOut.TableDescription.TableArn))
 	}
 
+	// A new table, so nothing an old entry under this name recorded, its key
+	// above all, applies to it.
+	status.RemoveManagedResource(&ledger, resourceType, resourceName)
 	now := metav1.Now()
 	status.UpsertManagedResource(&ledger, depsv1alpha1.ManagedResource{
 		Type:           resourceType,
@@ -483,10 +530,24 @@ func createTable(
 }
 
 // reconcileTableAttributes corrects drift on an already-ACTIVE table's
-// mutable configuration: BillingMode (driven by spec.overrides.billingMode,
-// defaulting to on-demand) and point-in-time recovery (driven by
-// spec.backup.enabled). table is the description the caller just read.
+// mutable configuration: billing mode, deletion protection, the SSE key and
+// point-in-time recovery. table is the description the caller just read.
+// An UpdateTable leaves the table UPDATING, and DynamoDB refuses the next
+// one until it is ACTIVE again, so a pass sends at most one and leaves the
+// rest to the passes after it.
 func reconcileTableAttributes(ctx context.Context, awsClient dynamodbAPI, tableName string, table *types.TableDescription, opts tableOptions, recordEvent status.EventRecorder) error {
+	if update, what := nextTableUpdate(tableName, table, opts); update != nil {
+		if _, err := awsClient.UpdateTable(ctx, update); err != nil {
+			return fmt.Errorf("correcting %s: %w", what, err)
+		}
+		return nil
+	}
+	return reconcilePointInTimeRecovery(ctx, awsClient, tableName, aws.ToString(table.TableArn), opts, recordEvent)
+}
+
+// nextTableUpdate returns the first UpdateTable the table needs, and what it
+// corrects, or nil when none is needed.
+func nextTableUpdate(tableName string, table *types.TableDescription, opts tableOptions) (*dynamodb.UpdateTableInput, string) {
 	desiredMode := billingModeFor(opts.billingMode)
 	// A nil BillingModeSummary means this table predates the field's
 	// introduction — every table AWS ever created before PAY_PER_REQUEST
@@ -499,55 +560,45 @@ func reconcileTableAttributes(ctx context.Context, awsClient dynamodbAPI, tableN
 	if table.BillingModeSummary != nil {
 		currentMode = table.BillingModeSummary.BillingMode
 	}
-
 	if currentMode != desiredMode {
-		updateInput := &dynamodb.UpdateTableInput{
-			TableName:   &tableName,
-			BillingMode: desiredMode,
-		}
+		update := &dynamodb.UpdateTableInput{TableName: &tableName, BillingMode: desiredMode}
 		if desiredMode == types.BillingModeProvisioned {
-			updateInput.ProvisionedThroughput = &types.ProvisionedThroughput{
+			update.ProvisionedThroughput = &types.ProvisionedThroughput{
 				ReadCapacityUnits:  aws.Int64(provisionedDefaultCapacityUnits),
 				WriteCapacityUnits: aws.Int64(provisionedDefaultCapacityUnits),
 			}
 		}
-		if _, err := awsClient.UpdateTable(ctx, updateInput); err != nil {
-			return fmt.Errorf("correcting billing mode: %w", err)
-		}
+		return update, "billing mode"
 	}
 
 	// Only an explicit setting is kept in line; unset leaves the table as it
 	// is, adopted ones included.
 	if want := opts.deletionProtection; want != nil && aws.ToBool(table.DeletionProtectionEnabled) != *want {
-		if _, err := awsClient.UpdateTable(ctx, &dynamodb.UpdateTableInput{TableName: &tableName, DeletionProtectionEnabled: want}); err != nil {
-			return fmt.Errorf("correcting deletion protection: %w", err)
-		}
+		return &dynamodb.UpdateTableInput{TableName: &tableName, DeletionProtectionEnabled: want}, "deletion protection"
 	}
 
 	// Only ever corrects the "enable, or point at a different key" direction
 	// — same accepted gap as SQS/SNS's own encryption drift correction:
 	// removing encryption from spec doesn't proactively disable it on an
 	// already-encrypted table.
-	if opts.kmsKeyARN != nil {
-		currentKeyARN := ""
-		if table.SSEDescription != nil {
-			currentKeyARN = aws.ToString(table.SSEDescription.KMSMasterKeyArn)
-		}
-		if currentKeyARN != *opts.kmsKeyARN {
-			if _, err := awsClient.UpdateTable(ctx, &dynamodb.UpdateTableInput{
-				TableName: &tableName,
-				SSESpecification: &types.SSESpecification{
-					Enabled:        aws.Bool(true),
-					SSEType:        types.SSETypeKms,
-					KMSMasterKeyId: opts.kmsKeyARN,
-				},
-			}); err != nil {
-				return fmt.Errorf("correcting server-side encryption key: %w", err)
-			}
-		}
+	if opts.kmsKeyARN == nil {
+		return nil, ""
 	}
-
-	return reconcilePointInTimeRecovery(ctx, awsClient, tableName, aws.ToString(table.TableArn), opts, recordEvent)
+	currentKeyARN := ""
+	if table.SSEDescription != nil {
+		currentKeyARN = aws.ToString(table.SSEDescription.KMSMasterKeyArn)
+	}
+	if currentKeyARN == *opts.kmsKeyARN {
+		return nil, ""
+	}
+	return &dynamodb.UpdateTableInput{
+		TableName: &tableName,
+		SSESpecification: &types.SSESpecification{
+			Enabled:        aws.Bool(true),
+			SSEType:        types.SSETypeKms,
+			KMSMasterKeyId: opts.kmsKeyARN,
+		},
+	}, "server-side encryption key"
 }
 
 func recordVerified(ledger []depsv1alpha1.ManagedResource, ledgerName, arn string, deletionPolicy depsv1alpha1.DeletionPolicy, force bool) []depsv1alpha1.ManagedResource {

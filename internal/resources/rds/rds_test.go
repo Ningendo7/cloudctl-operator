@@ -365,6 +365,27 @@ func TestEnsure_RefusesUnownedExistingInstance(t *testing.T) {
 	}
 }
 
+func TestEnsure_ARefusedInstanceGetsNoDedicatedKey(t *testing.T) {
+	client := newFakeRDS()
+	kmsClient := kmstest.NewFakeKMSClient()
+	grant := newAuthorizedSubnetGroupGrant("prod-private-data-tier", "default")
+	k8sClient := fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(grant).Build()
+	instanceID := cloudctlaws.ResourceName("default", "checkout-service", resourceType, "orders-db", 63)
+	spec := baseInstanceSpec("orders-db")
+	spec.Encryption = &depsv1alpha1.EncryptionSpec{Enabled: true}
+	client.instances[instanceID] = existingInstanceMatching(instanceID, spec)
+	client.instances[instanceID].tags = map[string]string{cloudctlaws.OwnerTagKey: cloudctlaws.OwnerTagValue("default", "other-service")}
+
+	ledger, err := Ensure(context.Background(), client, kmsClient, newFakeEC2(), k8sClient, "default", "checkout-service", "uid-1", "us-east-1", "123456789012", &depsv1alpha1.RDSSpec{Resources: []depsv1alpha1.RDSInstanceSpec{spec}}, nil, nil, nil)
+	var reconcileErr *cloudctlaws.ReconcileError
+	if !errors.As(err, &reconcileErr) || reconcileErr.Reason != reasons.OwnedByAnotherCR {
+		t.Fatalf("expected reason %s, got %v", reasons.OwnedByAnotherCR, err)
+	}
+	if kmsClient.KeyCount() != 0 || status.HasManagedResource(ledger, "kms", kms.DedicatedKeyLedgerName(resourceType, "orders-db")) {
+		t.Errorf("a refused instance must not get a key: %d keys, ledger %+v", kmsClient.KeyCount(), ledger)
+	}
+}
+
 // TestEnsure_RefusesUnownedInstanceStillProvisioning proves ownership is
 // checked before the status gate, not after: a foreign instance that
 // hasn't even finished creating yet must still be refused immediately,

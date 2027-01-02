@@ -1046,6 +1046,30 @@ func TestEnsure_TakesOverAKnownKeyWhoseTagsCarryThePreviousUID(t *testing.T) {
 	}
 }
 
+func TestDedicatedKeyWaitsForOwnership(t *testing.T) {
+	key := depsv1alpha1.ManagedResource{Type: resourceType, Name: DedicatedKeyLedgerName("sqs", "orders")}
+	queue := depsv1alpha1.ManagedResource{Type: "sqs", Name: "orders", State: depsv1alpha1.ManagedResourceStateVerified}
+	letGo := queue
+	letGo.State = depsv1alpha1.ManagedResourceStateRelinquished
+	tests := []struct {
+		name   string
+		ledger []depsv1alpha1.ManagedResource
+		want   bool
+	}{
+		{"a new resource", nil, true},
+		{"a resource that was let go", []depsv1alpha1.ManagedResource{letGo}, true},
+		{"the CR's resource", []depsv1alpha1.ManagedResource{queue}, false},
+		{"a key that exists", []depsv1alpha1.ManagedResource{key}, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := DedicatedKeyWaitsForOwnership(tt.ledger, "sqs", "orders"); got != tt.want {
+				t.Errorf("DedicatedKeyWaitsForOwnership() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestPinsAKey(t *testing.T) {
 	dedicated := depsv1alpha1.ManagedResource{Type: resourceType, Name: DedicatedKeyLedgerName("sqs", "orders")}
 	tests := []struct {
