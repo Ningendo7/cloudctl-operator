@@ -119,6 +119,32 @@ func TestCheckConsumeReferences_StillMissingPastThreshold_EscalatesReason(t *tes
 	}
 }
 
+// A reference False for another reason for longer than the threshold, whose
+// producer then goes missing, has only just started waiting for it.
+func TestCheckConsumeReferences_TheWaitForAProducerStartsWhenItGoesMissing(t *testing.T) {
+	c := fake.NewClientBuilder().WithScheme(newSharedWithScheme(t)).Build()
+	consumer := consumerWithDanglingRef()
+	consumer.Status.Conditions = []metav1.Condition{{
+		Type:               conditionTypeConsumeReferences,
+		Status:             metav1.ConditionFalse,
+		Reason:             reasons.ConsumeNotAuthorized,
+		Message:            "stale",
+		LastTransitionTime: metav1.NewTime(time.Now().Add(-consumeReferenceDanglingThreshold - time.Hour)),
+		ObservedGeneration: consumer.Generation,
+	}}
+
+	for pass := 1; pass <= 2; pass++ {
+		checkConsumeReferences(context.Background(), c, consumer)
+		cond := apimeta.FindStatusCondition(consumer.Status.Conditions, conditionTypeConsumeReferences)
+		if cond == nil || cond.Reason != reasons.ProducerNotFoundYet {
+			t.Fatalf("pass %d: condition = %+v, want %s", pass, cond, reasons.ProducerNotFoundYet)
+		}
+		if time.Since(cond.LastTransitionTime.Time) > time.Minute {
+			t.Errorf("pass %d: the wait is timed from %v, before the producer went missing", pass, cond.LastTransitionTime)
+		}
+	}
+}
+
 func TestCheckConsumeReferences_ManyDanglingRefsStayWithinTheMessageLimit(t *testing.T) {
 	consumer := consumerWithDanglingRef()
 	refs := make([]depsv1alpha1.ConsumeRef, 1000)

@@ -21,6 +21,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -269,6 +270,33 @@ func TestVerifyChosenID(t *testing.T) {
 			t.Fatalf("verifyChosenID() = %v, want the takeover allowed", err)
 		}
 	})
+	t.Run("a gone CR's IDs are dropped, a live one's kept", func(t *testing.T) {
+		r, cr, _ := setup(owner("uid-now"))
+		if err := r.verifyChosenID(context.Background(), cr, cr.Status.ManagedResources[0]); err != nil {
+			t.Fatalf("verifyChosenID() = %v", err)
+		}
+		// A pass relying on it counts as use.
+		var liveKey any
+		r.verifiedIDs.Range(func(key, _ any) bool { liveKey = key; return false })
+		r.verifiedIDs.Store(liveKey, verifiedID{arn: keyARN, at: time.Now().Add(-verifiedIDIdle / 2)})
+		if err := r.verifyChosenID(context.Background(), cr, cr.Status.ManagedResources[0]); err != nil {
+			t.Fatalf("verifyChosenID() = %v", err)
+		}
+		if seen, _ := r.verifiedIDs.Load(liveKey); time.Since(seen.(verifiedID).at) > time.Minute {
+			t.Errorf("the live CR's ID was last used at %v, want now", seen.(verifiedID).at)
+		}
+
+		r.verifiedIDs.Store("uid-gone", verifiedID{arn: keyARN, at: time.Now().Add(-verifiedIDIdle - time.Minute)})
+		r.verifiedIDsSwept.Store(time.Now().Add(-verifiedIDIdle - time.Minute).UnixNano())
+		if err := r.verifyChosenID(context.Background(), cr, cr.Status.ManagedResources[0]); err != nil {
+			t.Fatalf("verifyChosenID() = %v", err)
+		}
+		var kept []any
+		r.verifiedIDs.Range(func(key, _ any) bool { kept = append(kept, key); return true })
+		if len(kept) != 1 || kept[0] == "uid-gone" {
+			t.Errorf("remembered %q, want only the live CR's key", kept)
+		}
+	})
 	t.Run("a relinquished key is not read", func(t *testing.T) {
 		r, cr, calls := setup(nil)
 		cr.Status.ManagedResources[0].State = depsv1alpha1.ManagedResourceStateRelinquished
@@ -424,6 +452,25 @@ func TestDeployment_ACRLabelledForAnotherDeploymentIsLeftAlone(t *testing.T) {
 	}
 }
 
+// A CR handed to another deployment keeps no failure count here.
+func TestDeployment_ACRLeftAloneKeepsNoBackoff(t *testing.T) {
+	withDeployment(t, "prod")
+	cr := ledgerTestCR()
+	cr.Labels = map[string]string{predicates.DeploymentLabel: "staging"}
+	patches := 0
+	r := newCountingReconciler(t, &patches, cr)
+	request := reconcile.Request{Namespace: cr.Namespace, Name: cr.Name}
+	r.transientDelay(request.NamespacedName)
+	r.transientDelay(request.NamespacedName)
+
+	if _, err := r.Reconcile(context.Background(), request); err != nil {
+		t.Fatalf("Reconcile() error = %v", err)
+	}
+	if n := r.transientBackoffLimiter().NumRequeues(request); n != 0 {
+		t.Errorf("%d failures still counted for a CR this operator no longer handles", n)
+	}
+}
+
 func TestDeployment_ANewCRTakesTheOperatorsNameAndKeepsIt(t *testing.T) {
 	withDeployment(t, "prod")
 	cr := ledgerTestCR()
@@ -469,6 +516,13 @@ func withCluster(t *testing.T, name string) {
 // A cluster restored from another's etcd backup has the same CR, UID and
 // status; it must not act on the other cluster's resources until handed them.
 func TestCluster_ACRFromAnotherClusterIsStoppedUntilHandedOver(t *testing.T) {
+	t.Run("with its finalizer", func(t *testing.T) { testClusterHandover(t, false) })
+	// A restore that leaves finalizers out: the pass adds it, and its patch
+	// must not undo the handover.
+	t.Run("without its finalizer", func(t *testing.T) { testClusterHandover(t, true) })
+}
+
+func testClusterHandover(t *testing.T, dropFinalizer bool) {
 	withCluster(t, "blue")
 	cr := ledgerTestCR()
 	cr.UID = "uid-1"
@@ -510,6 +564,9 @@ func TestCluster_ACRFromAnotherClusterIsStoppedUntilHandedOver(t *testing.T) {
 		t.Fatalf("test setup broken: blue's ledger has role %q", blueRole.ARN)
 	}
 	stored.Annotations = map[string]string{cloudctlaws.AdoptFromUIDAnnotation: "blue/uid-1"}
+	if dropFinalizer {
+		stored.Finalizers = nil
+	}
 	if err := r.Update(context.Background(), &stored); err != nil {
 		t.Fatal(err)
 	}

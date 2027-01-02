@@ -51,14 +51,18 @@ func removeFinalizer(ctx context.Context, c client.Client, cr *depsv1alpha1.AppD
 // field this version of the operator does not know about is never written
 // back. A merge patch replaces the list, so it carries the resource version:
 // another writer's finalizer added meanwhile fails the patch instead of being
-// dropped.
+// dropped. The lock also means the status the patch returns is the one the
+// pass read, so what the pass has changed in it so far is put back.
 func patchFinalizers(
 	ctx context.Context, c client.Client, cr *depsv1alpha1.AppDependencies,
 	change func(client.Object, string) bool,
 ) error {
 	patch := client.MergeFromWithOptions(cr.DeepCopy(), client.MergeFromWithOptimisticLock{})
 	change(cr, finalizerName)
-	return c.Patch(ctx, cr, patch)
+	pending := cr.Status.DeepCopy()
+	err := c.Patch(ctx, cr, patch)
+	cr.Status = *pending
+	return err
 }
 
 // hasFinalizer reports whether cr still carries our finalizer.

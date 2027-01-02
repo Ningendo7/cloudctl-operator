@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -85,8 +86,9 @@ type AppDependenciesReconciler struct {
 	transientBackoff     workqueue.TypedRateLimiter[reconcile.Request]
 	transientBackoffOnce sync.Once
 	// verifiedIDs remembers which AWS-chosen IDs in ledgers this process has
-	// seen carry their CR's owner tags; see verifyChosenIDs.
-	verifiedIDs sync.Map
+	// seen carry their CR's owner tags; see verifyChosenID.
+	verifiedIDs      sync.Map
+	verifiedIDsSwept atomic.Int64
 	// alarmOwnerChecks remembers which alarms were found to be their CR's,
 	// and when.
 	alarmOwnerChecks alarms.OwnerChecks
@@ -121,6 +123,7 @@ func (r *AppDependenciesReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	}
 	// The cross-CR watches queue CRs whatever deployment handles them.
 	if !predicates.Handles(&cr, cloudctlaws.Deployment(), !r.IgnoreUnlabelled) {
+		r.resetTransientBackoff(req.NamespacedName)
 		return ctrl.Result{}, nil
 	}
 
@@ -171,8 +174,7 @@ func (r *AppDependenciesReconciler) reconcileNormal(ctx context.Context, cr *dep
 		return ctrl.Result{}, err
 	}
 	// The name and cluster the CR's resources get or already have:
-	// refuseLedger let the pass through. Set after the finalizer update, which
-	// replaces the status in memory with the stored one.
+	// refuseLedger let the pass through.
 	cr.Status.Deployment = cloudctlaws.Deployment()
 	cr.Status.Cluster = cloudctlaws.Cluster()
 	// Adding a finalizer only touches metadata, not spec, so it won't bump
