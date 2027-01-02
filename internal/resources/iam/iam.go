@@ -119,7 +119,8 @@ func Ensure(
 
 	permissionsPolicy, err := ensurePermissionsPolicy(grants)
 	if err != nil {
-		return ledger, "", err
+		ledger, narrowErr := narrowRolePolicy(ctx, iamClient, cr, ledger, grants)
+		return ledger, "", errors.Join(err, narrowErr)
 	}
 
 	// Inside the trust window tags and policy aren't read back; GetRole still

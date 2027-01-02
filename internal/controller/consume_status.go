@@ -102,6 +102,9 @@ func checkConsumeReferences(ctx context.Context, k8sClient client.Client, cr *de
 		)
 	default:
 		reason, message := consumeProblemReason(cr, unauthorized, undeclared, status.JoinCapped(append(problems, unreadable...), "; "))
+		if reason == reasons.ProducerNotFoundYet {
+			startProducerWait(cr)
+		}
 		status.SetSectionCondition(
 			&cr.Status.Conditions, conditionTypeConsumeReferences, metav1.ConditionFalse,
 			reason, message, cr.Generation, sectionTypes,
@@ -120,13 +123,29 @@ func consumeProblemReason(cr *depsv1alpha1.AppDependencies, unauthorized, undecl
 		return reasons.ConsumedResourceNotDeclared, message
 	}
 	existing := apimeta.FindStatusCondition(cr.Status.Conditions, conditionTypeConsumeReferences)
-	if existing != nil && existing.Status == metav1.ConditionFalse &&
-		time.Since(existing.LastTransitionTime.Time) > consumeReferenceDanglingThreshold {
+	if waitingForProducer(existing) && time.Since(existing.LastTransitionTime.Time) > consumeReferenceDanglingThreshold {
 		return reasons.ProducerLikelyMisconfigured, fmt.Sprintf(
 			"%s (unresolved for over %s - this looks like a real misconfiguration, e.g. a typo in the consumer's namespace/name, rather than a startup-ordering race)",
 			message, consumeReferenceDanglingThreshold)
 	}
 	return reasons.ProducerNotFoundYet, message
+}
+
+// waitingForProducer reports whether the condition already says a producer
+// is missing. Its LastTransitionTime is then when the wait began.
+func waitingForProducer(c *metav1.Condition) bool {
+	return c != nil && c.Status == metav1.ConditionFalse &&
+		(c.Reason == reasons.ProducerNotFoundYet || c.Reason == reasons.ProducerLikelyMisconfigured)
+}
+
+// startProducerWait drops a False condition given for another reason, so the
+// one set next is stamped now: LastTransitionTime only moves with the status,
+// and would otherwise time the wait from that other problem.
+func startProducerWait(cr *depsv1alpha1.AppDependencies) {
+	existing := apimeta.FindStatusCondition(cr.Status.Conditions, conditionTypeConsumeReferences)
+	if existing != nil && existing.Status == metav1.ConditionFalse && !waitingForProducer(existing) {
+		apimeta.RemoveStatusCondition(&cr.Status.Conditions, conditionTypeConsumeReferences)
+	}
 }
 
 // allConsumeRefs flattens every reference to another CR's resource across the

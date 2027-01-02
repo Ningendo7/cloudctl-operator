@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -232,7 +233,9 @@ func (r *AppDependenciesReconciler) verifyChosenID(ctx context.Context, cr *deps
 		return nil
 	}
 	key := string(cr.UID) + "\x00" + entry.Type + "\x00" + entry.Name
-	if seen, ok := r.verifiedIDs.Load(key); ok && seen == entry.ARN {
+	r.sweepVerifiedIDs()
+	if seen, ok := r.verifiedIDs.Load(key); ok && seen.(verifiedID).arn == entry.ARN {
+		r.verifiedIDs.Store(key, verifiedID{arn: entry.ARN, at: time.Now()})
 		return nil
 	}
 	owned, found, err := check(ctx, r, entry.ARN, cr.Namespace, cr.Name, string(cr.UID))
@@ -244,6 +247,34 @@ func (r *AppDependenciesReconciler) verifyChosenID(ctx context.Context, cr *deps
 	case !owned:
 		return &cloudctlaws.LedgerMismatchError{Type: entry.Type, Name: entry.Name, ARN: entry.ARN, Want: "a resource tagged as this CR's"}
 	}
-	r.verifiedIDs.Store(key, entry.ARN)
+	r.verifiedIDs.Store(key, verifiedID{arn: entry.ARN, at: time.Now()})
 	return nil
+}
+
+// verifiedID is an ARN verifyChosenID found to be its CR's, and when a pass
+// last relied on that.
+type verifiedID struct {
+	arn string
+	at  time.Time
+}
+
+// verifiedIDIdle is how long an ID no pass has relied on is kept: far longer
+// than the drift interval a live CR is reconciled at, so only a gone CR's IDs
+// are dropped. One dropped early is only read again.
+const verifiedIDIdle = time.Hour
+
+// sweepVerifiedIDs drops the IDs no pass has relied on for verifiedIDIdle, at
+// most once in that time.
+func (r *AppDependenciesReconciler) sweepVerifiedIDs() {
+	now := time.Now()
+	last := r.verifiedIDsSwept.Load()
+	if now.Sub(time.Unix(0, last)) < verifiedIDIdle || !r.verifiedIDsSwept.CompareAndSwap(last, now.UnixNano()) {
+		return
+	}
+	r.verifiedIDs.Range(func(key, seen any) bool {
+		if now.Sub(seen.(verifiedID).at) > verifiedIDIdle {
+			r.verifiedIDs.CompareAndDelete(key, seen)
+		}
+		return true
+	})
 }

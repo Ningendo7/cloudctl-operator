@@ -853,6 +853,26 @@ func TestEnsure_AnUnchangedAlarmIsClaimedForThisClusterAtItsCheck(t *testing.T) 
 	}
 }
 
+// An alarm no pass looks at any more, such as a deleted CR's, is dropped once
+// past the trust window.
+func TestOwnerChecks_DropEntriesPastTheTrustWindow(t *testing.T) {
+	var checks OwnerChecks
+	old := time.Now().Add(-status.TrustWindow - time.Minute)
+	checks.checked.Store("gone-owned", old)
+	checks.foreign.Store("gone-foreign", old)
+	checks.swept.Store(old.UnixNano())
+
+	checks.record("live")
+	for key, m := range map[string]*sync.Map{"gone-owned": &checks.checked, "gone-foreign": &checks.foreign} {
+		if _, ok := m.Load(key); ok {
+			t.Errorf("%s is still remembered", key)
+		}
+	}
+	if !checks.recent("live") {
+		t.Error("the alarm just checked was dropped")
+	}
+}
+
 // Deleted alarms are forgotten, so the checks hold only alarms that exist.
 func TestCleanup_ForgetsTheAlarmsItDeletes(t *testing.T) {
 	client := newFakeCloudWatch()

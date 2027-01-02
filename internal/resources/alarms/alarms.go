@@ -45,6 +45,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -123,6 +124,7 @@ type ownership struct {
 type OwnerChecks struct {
 	checked sync.Map // ownerCheckKey -> time.Time
 	foreign sync.Map // ownerCheckKey -> time.Time
+	swept   atomic.Int64
 }
 
 // ownerCheckKey includes the UID, so a CR recreated under the same name
@@ -137,6 +139,7 @@ func (c *OwnerChecks) recent(key string) bool {
 
 func (c *OwnerChecks) record(key string) {
 	if c != nil {
+		c.sweep()
 		c.checked.Store(key, time.Now())
 	}
 }
@@ -153,7 +156,27 @@ func (c *OwnerChecks) recentlyForeign(key string) bool {
 
 func (c *OwnerChecks) recordForeign(key string) {
 	if c != nil {
+		c.sweep()
 		c.foreign.Store(key, time.Now())
+	}
+}
+
+// sweep drops entries past the trust window, at most once a window: an alarm
+// no pass looks at any more, such as a deleted CR's, is never read again to
+// drop its own.
+func (c *OwnerChecks) sweep() {
+	now := time.Now()
+	last := c.swept.Load()
+	if now.Sub(time.Unix(0, last)) < status.TrustWindow || !c.swept.CompareAndSwap(last, now.UnixNano()) {
+		return
+	}
+	for _, m := range []*sync.Map{&c.checked, &c.foreign} {
+		m.Range(func(key, at any) bool {
+			if now.Sub(at.(time.Time)) > status.TrustWindow {
+				m.CompareAndDelete(key, at)
+			}
+			return true
+		})
 	}
 }
 
